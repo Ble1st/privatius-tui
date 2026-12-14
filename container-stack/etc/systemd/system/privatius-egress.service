@@ -1,0 +1,13 @@
+[Unit]
+Description=privatius: Egress-Positivliste fuer den hermes-Container-Stack (nftables)
+Wants=network-online.target
+After=network-online.target firewalld.service
+Before=user@993.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/privatius-egress load
+
+[Install]
+WantedBy=multi-user.target

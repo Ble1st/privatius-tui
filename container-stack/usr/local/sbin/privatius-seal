@@ -1,0 +1,202 @@
+#!/usr/bin/python3
+"""privatius-seal (v2, 2026-11-30) - laeuft als root per privatius-seal.path.
+
+/weiter-Ablauf (Hermes/Guard legt Anfragen im Notaus-Ordner ab, uid 10000):
+  weiter-<rand>.req mit Inhalt "NEU"  -> frischen Code erzeugen, per signal-broker an den Besitzer
+                                         schicken (5 Min gueltig, nur wenn NOTAUS/Ruhe aktiv)
+  weiter-<rand>.req mit Inhalt <code> -> Code pruefen (frischer Code oder Notfall-Code aus
+                                         weiter-codes.sha256), gueltig -> verbrauchen + aufheben
+  Antwort als <req>.res (root-eigen), der Guard zeigt sie im Chat an.
+Hermes sieht den Code nie: er wird hier erzeugt, nur als Hash gespeichert (root-only) und ueber
+notify.sock direkt an den Besitzer geschickt.
+Danach: alle Dateien in Notaus-/Ruhe-Ordner root-eigen (Agent kann NOTAUS nicht selbst loeschen).
+"""
+import glob, hashlib, json, os, secrets, shutil, socket, stat, subprocess, sys, time
+
+KS = "/srv/hermes-stack/run/killswitch"
+RU = "/srv/hermes-stack/run/guard"
+KILL = os.path.join(KS, "llmproxy.disabled")
+RUHE = os.path.join(RU, "hermes-ruhemodus")
+NOTIFY = "/srv/hermes-stack/run/sockets/notify.sock"
+PAPER = "/root/privatius/weiter-codes.sha256"
+STATE = "/root/privatius/weiter-state.json"
+TTL = 300                 # Gueltigkeit frischer Code (s)
+MAX_TRIES_PER_CODE = 3
+GEN_MIN_GAP = 30          # s zwischen zwei Code-Anforderungen
+GEN_PER_HOUR = 10
+CHECKS_PER_HOUR = 20      # Code-Pruefungen gesamt (gegen Durchprobieren)
+ALPHA = "abcdefghjkmnpqrstuvwxyz23456789"
+
+
+def log(msg):
+    subprocess.run(["logger", "-t", "privatius-seal", msg], check=False)
+
+
+def h(code):
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save(st):
+    tmp = STATE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def recent(lst, win, now):
+    return [t for t in lst if now - t < win]
+
+
+def send(text):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(10)
+            s.connect(NOTIFY)
+            s.sendall(json.dumps({"text": text, "level": "warn"}, ensure_ascii=False).encode() + b"\n")
+            s.makefile().readline()
+        return True
+    except Exception as e:
+        log(f"Signal-Versand fehlgeschlagen: {type(e).__name__}")
+        return False
+
+
+def respond(req, text):
+    fd = os.open(req + ".res", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def active():
+    return [n for n, p in (("NOTAUS", KILL), ("RUHEMODUS", RUHE)) if os.path.exists(p)]
+
+
+def lies_sicher(pfad, maxlen):
+    """Sicherheitsreview 14.12.: kein isfile->open-Wettlauf (FIFO blockiert sonst ewig), keine Symlinks."""
+    fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("keine normale Datei")
+        return os.read(fd, maxlen)
+    finally:
+        os.close(fd)
+
+
+def handle(req, st, now):
+    try:
+        try:
+            raw = lies_sicher(req, 64).decode("ascii", "ignore").strip()
+        except (ValueError, OSError):
+            os.unlink(req)
+            return
+        if not raw and now - os.lstat(req).st_mtime < 5:
+            return                    # wird gerade geschrieben -> naechstes Ereignis
+        os.unlink(req)
+    except FileNotFoundError:
+        return
+    act = active()
+    if not act:
+        return respond(req, "Es war weder NOTAUS noch Ruhemodus aktiv.")
+
+    if raw.upper() == "NEU":
+        gens = recent(st.get("gens", []), 3600, now)
+        if gens and now - gens[-1] < GEN_MIN_GAP:
+            return respond(req, f"⏳ Gerade erst einen Code geschickt — bitte {GEN_MIN_GAP} s warten.")
+        if len(gens) >= GEN_PER_HOUR:
+            log("weiter: Code-Anforderung abgelehnt (Stundenlimit)")
+            return respond(req, "⛔ Zu viele Code-Anforderungen in der letzten Stunde — später nochmal oder per SSH.")
+        code = "".join(secrets.choice(ALPHA) for _ in range(4)) + "-" + "".join(secrets.choice(ALPHA) for _ in range(4))
+        st["pending"] = {"hash": h(code), "exp": now + TTL, "tries": 0}
+        st["gens"] = gens + [now]
+        save(st)
+        ok = send(f"🔑 privatius: Code zum Aufheben von {', '.join(act)}: {code}\n"
+                  f"Gültig {TTL // 60} Min, einmalig. Eingeben mit: /weiter {code}\n"
+                  "Nicht selbst angefordert? Dann NICHT eingeben.")
+        log("weiter: neuer Code erzeugt und " + ("per Signal verschickt" if ok else "NICHT verschickt"))
+        return respond(req, "🔑 Code wurde dir per Signal geschickt (5 Min gültig). Eingeben mit: /weiter <code>"
+                       if ok else "⚠️ Code konnte nicht per Signal verschickt werden — bitte per SSH aufheben.")
+
+    code = "".join(c for c in raw.lower() if c in ALPHA or c == "-")
+    checks = recent(st.get("checks", []), 3600, now)
+    if len(checks) >= CHECKS_PER_HOUR:
+        log("weiter: Pruefung abgelehnt (Stundenlimit)")
+        return respond(req, "⛔ Zu viele Versuche in der letzten Stunde — später nochmal oder per SSH.")
+    st["checks"] = checks + [now]
+    ok, how = False, ""
+    p = st.get("pending")
+    if p and p["exp"] < now:
+        st.pop("pending", None)
+        p = None
+    if p and code and secrets.compare_digest(h(code), p["hash"]):
+        st.pop("pending", None)
+        ok, how = True, "frischer Code"
+    else:
+        try:
+            lines = open(PAPER).read().split()
+        except FileNotFoundError:
+            lines = []
+        if code and h(code) in lines:
+            lines.remove(h(code))
+            with open(PAPER, "w") as f:
+                f.write("\n".join(lines) + ("\n" if lines else ""))
+            ok, how = True, f"Notfall-Code (noch {len(lines)})"
+    if ok:
+        save(st)
+        for path in (KILL, RUHE):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        log(f"weiter: {how} ok -> {', '.join(act)} aufgehoben")
+        return respond(req, f"↪ aufgehoben: {', '.join(act)} — läuft wieder.")
+    if p:
+        p["tries"] += 1
+        if p["tries"] >= MAX_TRIES_PER_CODE:
+            st.pop("pending", None)
+    save(st)
+    log("weiter: Code falsch")
+    return respond(req, "❌ Code falsch oder abgelaufen. Neuen anfordern mit /weiter (ohne Code). Noch aktiv: "
+                   + ", ".join(act))
+
+
+def main():
+    time.sleep(0.3)
+    now = time.time()
+    st = load()
+    for req in sorted(glob.glob(os.path.join(KS, "weiter-*.req"))):
+        try:
+            handle(req, st, now)
+        except Exception as e:
+            log(f"weiter: Fehler {type(e).__name__}: {e}")
+    for res in glob.glob(os.path.join(KS, "weiter-*.req.res")):     # alte Antworten aufraeumen
+        try:
+            if now - os.lstat(res).st_mtime > 120:
+                os.unlink(res)
+        except FileNotFoundError:
+            pass
+    for d in (KS, RU):
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            try:
+                # Sicherheitsreview 14.12.: Links/FIFOs/Ordner sofort weg (vorab gelegter Symlink als
+                # llmproxy.disabled hätte den Notaus ins Leere zeigen lassen)
+                if not stat.S_ISREG(os.lstat(p).st_mode):
+                    os.unlink(p) if not stat.S_ISDIR(os.lstat(p).st_mode) else shutil.rmtree(p)
+                    log(f"seal: keine normale Datei entfernt: {name[:60]}")
+                    continue
+                if os.lstat(p).st_uid != 0:
+                    os.lchown(p, 0, 0)
+            except FileNotFoundError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

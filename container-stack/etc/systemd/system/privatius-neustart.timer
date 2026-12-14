@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius geplanter Neustart nach Updates, täglich 04:30 (wirkt nur an den Tagen aus health.json)
+
+[Timer]
+OnCalendar=*-*-* 04:30
+Persistent=false
+
+[Install]
+WantedBy=timers.target

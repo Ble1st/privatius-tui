@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Müll-Erinnerung am Vorabend (täglich 18:00)
+After=network-online.target
+ConditionPathExists=/etc/privatius/muell.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-muell erinnern

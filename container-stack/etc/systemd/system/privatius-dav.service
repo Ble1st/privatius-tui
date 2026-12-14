@@ -1,0 +1,17 @@
+[Unit]
+Description=privatius DAV-Weiterleitung zu Radicale (127.0.0.1:5232)
+Requires=privatius-dav.socket
+After=privatius-dav.socket
+
+[Service]
+# 2026-12-07: fester Benutzer statt DynamicUser — DynamicUser=yes schaltet NoNewPrivileges ein, und das
+# verhindert den SELinux-Wechsel in systemd_socket_proxyd_t (nnp_transition), Folge: name_connect verweigert.
+# Ebenso nicht setzen: NoNewPrivileges, RestrictAddressFamilies, SystemCallFilter, RestrictNamespaces und alles,
+# was NoNewPrivileges impliziert. Die Domäne darf per Boolean systemd_socket_proxyd_connect_any den Port nutzen.
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=32 127.0.0.1:5232
+User=davproxy
+Group=davproxy
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=

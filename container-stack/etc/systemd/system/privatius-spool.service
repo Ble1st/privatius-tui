@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Koeder -> NOTAUS, Meldungen (web-/ext-gateway, Backup) -> Signal/Mail
+StartLimitIntervalSec=60
+StartLimitBurst=20
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-health spool

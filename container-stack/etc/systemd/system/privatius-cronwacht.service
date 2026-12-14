@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Zeitplan-Wache — Regelverstöße anhalten, Änderungen melden
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+ExecStart=/usr/local/sbin/privatius-cronwacht
+PrivateTmp=yes

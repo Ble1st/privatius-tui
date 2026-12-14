@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Python-Paket-Anträge und Freigaben von Hermes
+
+[Path]
+PathChanged=/srv/hermes-stack/run/pip
+Unit=privatius-pip.service
+
+[Install]
+WantedBy=multi-user.target

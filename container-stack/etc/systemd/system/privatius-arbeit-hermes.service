@@ -1,0 +1,18 @@
+[Unit]
+Description=privatius: Arbeitsordner /home/besitzer/hermes als Ansicht für hermes (bindfs, Dateien gehören besitzer)
+# vor den rootless-Containern: die binden den Mountpunkt beim Start ein
+Before=user@993.service user@983.service privatius-sandbox-gateway.service
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0755 /srv/hermes-stack/arbeit
+ExecStartPre=/usr/bin/install -d -m 0700 /srv/hermes-stack/arbeit/hermes
+ExecStart=/usr/bin/bindfs -f -o allow_other,default_permissions,nosuid,nodev,context=system_u:object_r:container_file_t:s0 \
+    --map=1000/109999:@1000/@109999 --chown-ignore --chgrp-ignore --chmod-ignore --chmod-allow-x /home/besitzer/hermes /srv/hermes-stack/arbeit/hermes
+ExecStopPost=-/usr/bin/fusermount3 -uz /srv/hermes-stack/arbeit/hermes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

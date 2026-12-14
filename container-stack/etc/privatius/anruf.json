@@ -1,0 +1,12 @@
+{
+  "aktiv": true,
+  "max_tag": 5,
+  "max_tag_dringend": 7,
+  "abstand_min": 10,
+  "nacht_von": 22,
+  "nacht_bis": 5,
+  "trunk": "sipload",
+  "wartezeit_s": 40,
+  "versuche": 2,
+  "gueltig_min": 15
+}

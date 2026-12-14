@@ -1,0 +1,1556 @@
+#!/usr/bin/python3 -I
+"""privatius-health 1.2 (2026-12-14) — Überwachung von privatius-aicore mit Meldung per Signal.
+
+Läuft als root, am Hermes-Container vorbei (Hermes kann ihn weder sehen noch abschalten).
+
+  privatius-health check     alle 5 Min (privatius-health.timer): Zustände prüfen, nur Änderungen melden
+  privatius-health bericht   täglich 08:00 (privatius-bericht.timer): Lagebericht
+  privatius-health woche     sonntags 10:00 (privatius-woche.timer): Wochenbericht
+  privatius-health spool     sofort per privatius-spool.path: Köder-Anforderungen -> NOTAUS,
+                             Meldungen des web-gateway -> Signal
+  privatius-health test      wie check, schickt aber nichts (Ausgabe auf stdout)
+  privatius-health neustart  täglich 04:30 (privatius-neustart.timer): Neustart nach Updates, nur wenn in
+                             health.json auto_neustart.aktiv und der Wochentag passt, kein Alarm offen ist
+  privatius-health ablauf | images | abgleich | fehler   Einzelprüfungen mit Ausgabe (für das Menü)
+
+Meldeweg: /srv/hermes-stack/run/sockets/notify.sock (signal-broker). Kommt dort nichts an oder meldet der
+Broker unzustellbare Alarme (fallback-Marker), geht eine kurze Mail direkt per SMTP an den Besitzer
+(höchstens 3 pro Tag).
+Zustand: /var/lib/privatius-health/state.json, Einstellungen: /etc/privatius/health.json.
+"""
+import email.message
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import smtplib
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.3.0"   # 1.2.0 (2026-12-14): Abläufe, Erreichbarkeit, NetBird, Prognose, Verlauf, Images,
+#   Fehler-Zusammenfassung, Wartungsmodus, geplanter Neustart, Repo-Abgleich.
+# 1.1.0 (2026-12-03): Wochenbericht (sonntags), Verlauf der Meldungen
+CFG_PATH = "/etc/privatius/health.json"
+STATE_DIR = "/var/lib/privatius-health"
+STATE = os.path.join(STATE_DIR, "state.json")
+NOTIFY = "/srv/hermes-stack/run/sockets/notify.sock"
+STACK = "/srv/hermes-stack"
+KILLSWITCH = f"{STACK}/run/killswitch/llmproxy.disabled"
+RUHE = f"{STACK}/run/guard/hermes-ruhemodus"
+FALLBACK_MARKER = f"{STACK}/run/privatius-alarm-fallback/marker.json"
+BROKER_SPOOL = f"{STACK}/state/signal-broker/spool"
+GATEWAY_LOG = f"{STACK}/data/hermes/logs/gateway.log"
+LEDGER = f"{STACK}/state/llmproxy"
+KOEDER_DIRS = {"llmproxy": f"{STACK}/run/privatius-koeder", "web-gateway": "/var/lib/webgw-meldung/koeder"}
+WEB_MELDUNG = "/var/lib/webgw-meldung/meldung"
+EXT_MELDUNG = "/var/lib/extgw-meldung/meldung"   # 2026-12-04: ext-gateway (TrueNAS)
+BACKUP_MELDUNG = "/var/lib/privatius-backup-meldung"   # 2026-12-04: privatius-backup
+# 2026-12-04: Spool-Verzeichnis -> Quelle (Präfix der Meldung, Betreff der Ersatz-Mail)
+GALARM_MELDUNG = "/var/lib/galarm-meldung/meldung"   # 2026-12-07: groupalarm-gateway (Alarme, mehrzeilig)
+GALARM_STATUS = "/var/lib/galarm-state/status.json"
+TEL_MELDUNG = "/var/lib/voicebr-meldung/meldung"   # 2026-12-07: sprachbruecke (Hermes am Telefon)
+PENTEST_MELDUNG = "/var/lib/pentest-meldung/meldung"   # 2026-12-14: pentest-gateway
+SONNTAG_MELDUNG = "/var/lib/privatius-sonntag/meldung"   # 2026-12-14: Sonntagscheck (root)
+MUELL_MELDUNG = "/var/lib/privatius-muell/meldung"   # 2026-12-14: Abfuhrtermine (root)
+SKILL_MELDUNG = "/var/lib/privatius-skill/meldung"   # 2026-12-14: Skill-Vorschläge von Hermes (root)
+CRONWACHT_MELDUNG = "/var/lib/privatius-cronwacht/meldung"   # 2026-12-14: Zeitplan-Wache (root)
+PIP_MELDUNG = "/var/lib/privatius-pip/meldung"   # 2026-12-14: Paket-Anträge für die Sandbox (root)
+MELDE_QUELLEN = {WEB_MELDUNG: "web-gateway", EXT_MELDUNG: "ext-gateway", BACKUP_MELDUNG: "Backup",
+                 GALARM_MELDUNG: "GroupAlarm", TEL_MELDUNG: "Telefon", PENTEST_MELDUNG: "pentest",
+                 SONNTAG_MELDUNG: "Sonntagscheck",
+                 MUELL_MELDUNG: "Müll", SKILL_MELDUNG: "Skill-Vorschlag", CRONWACHT_MELDUNG: "Zeitplan-Wache",
+                 PIP_MELDUNG: "Paket-Antrag"}
+MEHRZEILIG = {GALARM_MELDUNG: 2000, WEB_MELDUNG: 1000, SONNTAG_MELDUNG: 3000, SKILL_MELDUNG: 1900,
+              CRONWACHT_MELDUNG: 1900, PIP_MELDUNG: 1900}   # signal-broker max_len 2000   # 1.2.0: web-gateway (amtliche Warnungen) mehrzeilig   # Quelle -> max. Länge; Zeilenumbrüche bleiben erhalten
+
+DEFAULTS = {
+    "users": {
+        "hermes": {"uid": 993, "units": ["hermes-gateway-pod", "llmproxy", "signal-cli", "signal-rpc-filter",
+                                         "signal-broker", "email-gateway", "hermes-agent"]},
+        "webgw": {"uid": 991, "units": ["web-gateway", "searxng"]},
+        "extgw": {"uid": 990, "units": ["ext-gateway"]},
+        "galarm": {"uid": 987, "units": ["groupalarm-gateway"]},
+        "telefon": {"uid": 986, "units": ["asterisk", "telefon"]},
+        "voicebr": {"uid": 985, "units": ["sprachbruecke"]},
+    },
+    "disk_warn": 85, "disk_alarm": 95, "mem_warn": 10, "mem_alarm": 5,
+    # 1.3.0 (2026-12-14): 8-GB-Swap-Datei; stark genutzter Swap = Zeichen für zu wenig RAM
+    "swap_erwartet": True, "swap_warn_mb": 1024, "swap_alarm_mb": 4096,
+    "ssh_session_gap_min": 60,
+    "max_meldungen_pro_stunde": 15,
+    "erinnern_h": 12,
+    "web_meldungen_pro_stunde": 10,
+    "mail_fallback_pro_tag": 3,
+    "backup_marker": None,          # Datei, deren mtime den letzten erfolgreichen Backup-Lauf anzeigt
+    "backup_max_alter_h": 30,
+    # 1.2.0
+    "ablauf": [],                   # [{"name": "...", "datum": "JJJJ-MM-TT"}] eigene Einträge (Tokens, Domains ...)
+    "ablauf_warn_tage": 30, "ablauf_alarm_tage": 7,
+    "tls_pruefen": [],              # ["host:port"] Zertifikate, deren Ablauf überwacht wird
+    "erreichbar": [],               # [{"name": "...", "url": "https://...", "max_ms": 3000}]
+    "netbird_wichtig": [],          # NetBird-Gerätenamen (erster Teil des FQDN), die erreichbar sein sollen
+    "netbird_max_min": 30,
+    "prognose_tage": 14,
+    "images_pruefen": True,
+    "auto_neustart": {"aktiv": False, "tage": ["So"]},
+    "abgleich": {"repo": "git@github.com:Ble1st/privatius-hermes.git", "zweig": "master", "pfad": "container-stack",
+                 "schluessel": "/root/.ssh/privatius-abgleich",
+                 "ignorieren": [r"^(docs|images)/", r"^README\.md$", r"^etc/privatius/health\.json$"]},
+}
+LEVEL_RANG = {"info": 0, "warn": 1, "alarm": 2}
+TEST = False
+
+
+# --- Hilfen ---------------------------------------------------------------------------------------------
+def cfg():
+    c = dict(DEFAULTS)
+    try:
+        with open(CFG_PATH) as f:
+            c.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    return c
+
+
+def run(cmd, timeout=60, env=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                           cwd="/", env=env)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 99, "", type(e).__name__
+
+
+def als_user(user, uid, cmd, timeout=60):
+    env = {"PATH": "/usr/sbin:/usr/bin", "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus", "HOME": f"/home/{user}"}
+    try:
+        import pwd
+        env["HOME"] = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        pass
+    return run(["runuser", "-u", user, "--"] + cmd, timeout, env)
+
+
+def journal(args, since):
+    rc, out, _ = run(["journalctl", "--no-pager", "-q", "-o", "short-iso", "--since", f"@{int(since)}"] + args, 90)
+    return out.splitlines() if rc == 0 else []
+
+
+def laden():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def speichern(st):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = STATE + ".neu"
+    with open(tmp, "w") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE)
+
+
+def kurz(s, n=300):
+    s = "".join(c if c.isprintable() else " " for c in str(s))
+    return " ".join(s.split())[:n]
+
+
+# --- Melden ---------------------------------------------------------------------------------------------
+def broker(text, level):
+    if TEST:
+        print(f"[{level}] {text}")
+        return True
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(15)
+            s.connect(NOTIFY)
+            s.sendall(json.dumps({"text": text, "level": level}, ensure_ascii=False).encode() + b"\n")
+            antwort = s.makefile().readline()
+        return bool(json.loads(antwort).get("ok"))
+    except (OSError, ValueError):
+        return False
+
+
+def verlauf(st, level, text):
+    jetzt = time.time()
+    v = [e for e in st.get("verlauf", []) if jetzt - e[0] < 8 * 86400]
+    v.append([jetzt, level, kurz(text, 200)])
+    st["verlauf"] = v[-500:]
+
+
+def zaehle(st, key, d):
+    """Zähler für Lagebericht (_heute, täglich zurückgesetzt) und Wochenbericht (_woche)."""
+    st[f"{key}_heute"] = st.get(f"{key}_heute", 0) + d
+    st[f"{key}_woche"] = st.get(f"{key}_woche", 0) + d
+
+
+def mail_fallback(st, c, betreff, text):
+    """Direkt per SMTP an den Besitzer, wenn Signal nicht geht. Höchstens c['mail_fallback_pro_tag'] pro Tag."""
+    jetzt = time.time()
+    liste = [t for t in st.get("mail_fallback", []) if jetzt - t < 86400]
+    if len(liste) >= c["mail_fallback_pro_tag"]:
+        return False
+    if TEST:
+        print(f"[MAIL] {betreff}: {text}")
+        return True
+    try:
+        with open(f"{STACK}/email-gateway.json") as f:
+            eg = json.load(f)
+        with open(f"{STACK}/secrets/email-password") as f:
+            pw = f.read().strip()
+        m = email.message.EmailMessage()
+        m["From"], m["To"], m["Subject"] = eg["smtp_from"], eg["allowed_to"][0], betreff
+        m.set_content(text + "\n\n-- privatius-health auf privatius-aicore (Signal-Weg gestört)\n")
+        with smtplib.SMTP(eg["smtp_host"], eg.get("smtp_port", 587), timeout=30) as s:
+            s.starttls(context=ssl.create_default_context())
+            s.login(eg["smtp_user"], pw)
+            s.send_message(m)
+    except Exception as e:                       # noqa: BLE001 - Fallback darf nie den Lauf abbrechen
+        print(f"mail_fallback fehlgeschlagen: {type(e).__name__}", file=sys.stderr)
+        return False
+    liste.append(jetzt)
+    st["mail_fallback"] = liste
+    return True
+
+
+class Melder:
+    """Sammelt Meldungen eines Laufs, begrenzt pro Stunde und schickt sie gebündelt."""
+
+    def __init__(self, st, c):
+        self.st, self.c, self.items = st, c, []
+
+    def add(self, level, text):
+        self.items.append((level, text))
+
+    def senden(self):
+        st, c = self.st, self.c
+        jetzt = time.time()
+        if wartung_bis():                 # 1.2.0: Wartungsmodus -> nur Alarme
+            for lv, t in self.items:
+                if lv != "alarm":
+                    print("(Wartung, nicht gesendet) " + t)
+                    verlauf(st, lv, t)
+            self.items = [i for i in self.items if i[0] == "alarm"]
+        gesendet = [t for t in st.get("gesendet", []) if jetzt - t < 3600]
+        rest = st.get("unterdrueckt", 0)
+        if not self.items and not rest:
+            return
+        frei = max(0, c["max_meldungen_pro_stunde"] - len(gesendet))
+        # Wichtigstes zuerst, Alarme immer
+        items = sorted(self.items, key=lambda x: -LEVEL_RANG[x[0]])
+        raus = [i for i in items if i[0] == "alarm"] + [i for i in items if i[0] != "alarm"][:max(0, frei - 1)]
+        weg = len(items) - len(raus)
+        if not raus and not rest:
+            st["unterdrueckt"] = rest + weg
+            return
+        level = max((l for l, _ in raus), key=lambda l: LEVEL_RANG[l], default="info")
+        zeilen = [t for _, t in raus]
+        if rest + weg:
+            zeilen.append(f"({rest + weg} weitere Meldungen wegen Begrenzung nicht einzeln gesendet; siehe "
+                          "journalctl -u privatius-health)")
+        text = "Server: " + zeilen[0] if len(zeilen) == 1 else "Server:\n- " + "\n- ".join(zeilen)
+        for lv, t in items:
+            print(t)
+            verlauf(st, lv, t)
+        if broker(text[:3500], level):
+            gesendet.append(jetzt)
+            st["unterdrueckt"] = 0
+            st["broker_fehler_seit"] = None
+        else:
+            st["unterdrueckt"] = 0
+            if not st.get("broker_fehler_seit"):
+                st["broker_fehler_seit"] = jetzt
+            if level != "info":
+                mail_fallback(st, c, "privatius-aicore: Meldung (Signal nicht erreichbar)", text)
+        st["gesendet"] = gesendet
+
+
+# --- Zustände (melden bei Änderung) ---------------------------------------------------------------------
+def zustaende(c, st):
+    """-> {schluessel: (level, text)} für alles, was gerade nicht in Ordnung ist."""
+    p = {}
+    # Dienste der Container-Benutzer
+    neustarts = st.setdefault("neustarts", {})
+    for user, u in c["users"].items():
+        rc, out, err = als_user(user, u["uid"], ["systemctl", "--user", "show", "-p", "Id,ActiveState,NRestarts"]
+                                + [f"{n}.service" for n in u["units"]])
+        if rc != 0:
+            p[f"user:{user}"] = ("alarm", f"Dienste von {user} nicht abfragbar ({kurz(err, 80)})")
+            continue
+        for block in out.strip().split("\n\n"):
+            kv = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+            name = kv.get("Id", "?").removesuffix(".service")
+            if kv.get("ActiveState") != "active":
+                p[f"unit:{name}"] = ("alarm", f"{name} läuft nicht ({kv.get('ActiveState')})")
+            n = int(kv.get("NRestarts") or 0)
+            alt = neustarts.get(name)
+            hist = [t for t in st.setdefault("neustart_zeiten", {}).get(name, []) if time.time() - t < 3600]
+            if alt is not None and n > alt:
+                hist += [time.time()] * (n - alt)
+                st.setdefault("_ereignisse", []).append(
+                    ("warn", f"{name} ist abgestürzt und wurde automatisch neu gestartet ({n - alt}×)"))
+            if len(hist) >= 3:
+                p[f"loop:{name}"] = ("alarm", f"{name} startet ständig neu ({len(hist)}× in 1 h)")
+            st["neustart_zeiten"][name] = hist
+            neustarts[name] = n
+    # fehlgeschlagene Dienste (System und Benutzer)
+    rc, out, _ = run(["systemctl", "--failed", "--plain", "--no-legend"])
+    for l in out.splitlines():
+        if l.split():
+            p[f"failed:{l.split()[0]}"] = ("warn", f"Dienst fehlgeschlagen: {l.split()[0]}")
+    for user, u in c["users"].items():
+        rc, out, _ = als_user(user, u["uid"], ["systemctl", "--user", "--failed", "--plain", "--no-legend"])
+        for l in out.splitlines():
+            if l.split():
+                p[f"failed:{user}:{l.split()[0]}"] = ("warn", f"Dienst von {user} fehlgeschlagen: {l.split()[0]}")
+    # llmproxy
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                "http://127.0.0.1:8090/healthz", timeout=10) as r:
+            if not json.loads(r.read(4096)).get("ok"):
+                raise ValueError
+    except Exception:                               # noqa: BLE001
+        p["llmproxy:health"] = ("alarm", "llmproxy antwortet nicht (Hermes kann nicht denken)")
+    # Signal (Sicht von Hermes) und Zustellung des Brokers
+    try:
+        with open(GATEWAY_LOG, "rb") as f:
+            f.seek(max(0, os.path.getsize(GATEWAY_LOG) - 400_000))
+            zeilen = f.read().decode("utf-8", "replace").splitlines()
+        letzte = [l for l in zeilen if "plugins.platforms.signal.adapter: Signal" in l and
+                  re.search(r"Signal(:| SSE:) (dis)?connected", l)]
+        if letzte and "disconnected" in letzte[-1]:
+            ts = time.mktime(time.strptime(letzte[-1][:19], "%Y-%m-%d %H:%M:%S")) - time.timezone
+            if time.time() - ts > 600:
+                p["signal:hermes"] = ("alarm", "Hermes ist seit über 10 Minuten nicht mit Signal verbunden")
+    except (OSError, ValueError):
+        pass
+    try:
+        alt = [f for f in os.scandir(BROKER_SPOOL) if time.time() - f.stat().st_mtime > 600]
+        if alt:
+            p["signal:spool"] = ("alarm", f"{len(alt)} Meldung(en) hängen seit über 10 Minuten im Signal-Broker")
+    except OSError:
+        pass
+    if os.path.exists(FALLBACK_MARKER):
+        p["signal:fallback"] = ("alarm", "Der Signal-Broker kann Alarme nicht zustellen (fallback-Marker)")
+    # Mail (email-gateway): IMAP-Fehler in den letzten 15 Minuten
+    ev = {}
+    for l in journal(["_UID=993"], time.time() - 900):
+        m = re.search(r"email-gateway\[\d+\]: (\{.*\})$", l)
+        if m:
+            try:
+                e = json.loads(m.group(1))
+                ev.setdefault(e.get("event"), []).append(e)
+            except ValueError:
+                pass
+    if len(ev.get("imap_fehler", [])) >= 5:
+        p["mail:imap"] = ("warn", "Mail-Abruf (IMAP) schlägt seit 15 Minuten fehl: "
+                          + kurz(ev["imap_fehler"][-1].get("err", ""), 120))
+    if ev.get("imap_paused"):
+        p["mail:passwort"] = ("warn", "Mail-Abruf pausiert (Passwort fehlt?)")
+    # Speicher, RAM, Last
+    gesehen = set()
+    for pfad in ("/", "/srv", "/var"):
+        try:
+            dev = os.stat(pfad).st_dev
+        except OSError:
+            continue
+        if dev in gesehen:
+            continue
+        gesehen.add(dev)
+        du = shutil.disk_usage(pfad)
+        proz = du.used * 100 / du.total
+        sv = os.statvfs(pfad)
+        iproz = 100 - sv.f_ffree * 100 / sv.f_files if sv.f_files else 0
+        w = max(proz, iproz)
+        if w >= c["disk_alarm"]:
+            p[f"disk:{pfad}"] = ("alarm", f"Platte {pfad} fast voll ({w:.0f} %)")
+        elif w >= c["disk_warn"]:
+            p[f"disk:{pfad}"] = ("warn", f"Platte {pfad} zu {w:.0f} % voll")
+    mi = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if len(l.split()) >= 2}
+    frei = mi.get("MemAvailable", 0) * 100 / max(1, mi.get("MemTotal", 1))
+    if frei < c["mem_alarm"]:
+        p["mem"] = ("alarm", f"Arbeitsspeicher fast voll ({frei:.0f} % frei)")
+    elif frei < c["mem_warn"]:
+        p["mem"] = ("warn", f"Arbeitsspeicher knapp ({frei:.0f} % frei)")
+    st_mb = mi.get("SwapTotal", 0) // 1024
+    sw_mb = max(0, mi.get("SwapTotal", 0) - mi.get("SwapFree", 0) - mi.get("SwapCached", 0)) // 1024
+    if c.get("swap_erwartet") and st_mb == 0:
+        p["swap"] = ("warn", "Kein Swap aktiv (Swap-Datei /swapfile fehlt oder ist aus)")
+    elif sw_mb >= c["swap_alarm_mb"]:
+        p["swap"] = ("alarm", f"Swap stark genutzt ({sw_mb / 1024:.1f} GB von {st_mb / 1024:.0f} GB) — RAM reicht nicht mehr")
+    elif sw_mb >= c["swap_warn_mb"]:
+        p["swap"] = ("warn", f"Swap genutzt ({sw_mb / 1024:.1f} GB) — RAM wird knapp, ggf. aufrüsten")
+    # 2026-12-04: Backup zu alt oder nie gelaufen -> Alarm (vorher nur im Lagebericht)
+    if c.get("backup_marker"):
+        try:
+            h = (time.time() - os.stat(c["backup_marker"]).st_mtime) / 3600
+            if h > c["backup_max_alter_h"]:
+                p["backup"] = ("alarm", f"Letztes erfolgreiches Backup vor {h:.0f} h (Grenze {c['backup_max_alter_h']} h)")
+        except OSError:
+            p["backup"] = ("alarm", "Kein erfolgreiches Backup gefunden")
+    # 2026-12-07: GroupAlarm-Abfrage (erst wenn ein Token hinterlegt ist)
+    try:
+        g = json.load(open(GALARM_STATUS))
+        if g.get("token"):
+            alt = time.time() - (g.get("letzte_ok") or 0)
+            if alt > 600:
+                p["galarm"] = ("alarm", f"GroupAlarm: keine erfolgreiche Abfrage seit {alt / 60:.0f} min"
+                               + (f" ({kurz(g.get('fehler'), 120)})" if g.get("fehler") else ""))
+            elif g.get("gesperrt"):
+                p["galarm"] = ("warn", "GroupAlarm: /ja und /nein wegen falscher Codes gesperrt")
+    except (OSError, ValueError):
+        pass
+    last = os.getloadavg()[1]
+    if last > 2 * (os.cpu_count() or 1):
+        p["last"] = ("warn", f"Hohe Last ({last:.1f} im 5-Minuten-Mittel)")
+    # Firewall: Tabellen geladen, Egress-Freigabe offen
+    rc, out, _ = run(["nft", "list", "tables"])
+    for t in ("privatius_egress", "privatius_webgw", "privatius_extgw", "privatius_backup", "privatius_galarm",
+              "privatius_telefon", "privatius_voicebr"):
+        if f"inet {t}" not in out:
+            p[f"nft:{t}"] = ("alarm", f"Firewall-Tabelle {t} ist NICHT geladen")
+    # CrowdSec (Log-Auswertung + Sperrliste) und die Firewall-Sperre dazu
+    for unit, name in (("crowdsec", "CrowdSec"), ("crowdsec-firewall-bouncer", "CrowdSec-Firewall-Sperre")):
+        rc2, o2, _ = run(["systemctl", "is-active", unit])
+        if o2.strip() != "active":
+            p[f"cs:{unit}"] = ("alarm", f"{name} läuft nicht ({o2.strip() or rc2})")
+    if "ip crowdsec" not in out:
+        p["nft:crowdsec"] = ("alarm", "Firewall-Tabelle crowdsec (Sperrliste) ist NICHT geladen")
+    rc, out, _ = run(["/usr/local/sbin/privatius-egress", "status"])
+    if "ohne Egress-Filter" in out:
+        p["nft:offen"] = ("info", "Egress-Freigabe für hermes ist offen (" + kurz(out, 80) + ")")
+    pod = pod_tabelle(c)
+    if pod is None:
+        p["nft:pod"] = ("alarm", "Firewall im Pod (privatius_pod) nicht geladen oder nicht prüfbar")
+    # Uhrzeit
+    rc, out, _ = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+    if out.strip() != "yes":
+        p["zeit"] = ("warn", "Uhrzeit nicht per NTP synchronisiert")
+    # SSH-Härtung
+    rc, out, _ = run(["sshd", "-T"])
+    werte = dict(l.split(None, 1) for l in out.splitlines() if " " in l)
+    if werte.get("passwordauthentication") != "no" or werte.get("permitrootlogin") not in (
+            "prohibit-password", "without-password", "no"):
+        p["ssh:haertung"] = ("alarm", "SSH erlaubt wieder Passwort-Login (sshd -T)")
+    # Notaus / Ruhe
+    if os.path.exists(KILLSWITCH):
+        p["notaus"] = ("warn", "NOTAUS ist aktiv (llmproxy gesperrt). Aufheben: /weiter")
+    if os.path.exists(RUHE):
+        p["ruhe"] = ("warn", "Ruhemodus ist aktiv. Aufheben: /weiter")
+    # Neustart nötig (neuer Kernel/Bibliotheken)
+    if st.get("_reboot_pruefen", True):
+        rc, out, _ = run(["dnf", "-q", "needs-restarting", "-r"], 120)
+        if rc == 1:
+            p["reboot"] = ("info", "Updates installiert, ein Neustart ist nötig")
+    return p, pod
+
+
+def pod_tabelle(c):
+    """Zähler der nft-Tabelle im Pod-Netz (als hermes per podman unshare). None = fehlt/nicht prüfbar."""
+    u = c["users"]["hermes"]
+    rc, out, _ = als_user("hermes", u["uid"], ["podman", "inspect", "systemd-hermes-gateway-infra",
+                                              "--format", "{{.State.Pid}}"])
+    if rc != 0 or not out.strip().isdigit():
+        return None
+    rc, out, _ = als_user("hermes", u["uid"], ["podman", "unshare", "nsenter", "-t", out.strip(), "-n",
+                                              "/usr/sbin/nft", "list", "table", "inet", "privatius_pod"])
+    if rc != 0:
+        return None
+    z = {}
+    for l in out.splitlines():
+        m = re.search(r"counter packets (\d+)", l)
+        if not m:
+            continue
+        if "8086" in l:
+            z["signalcli_direkt"] = int(m.group(1))
+        elif "skuid 10000" in l:
+            z["hermes_netz"] = int(m.group(1))
+    return z
+
+
+def webgw_zaehler():
+    rc, out, _ = run(["nft", "list", "table", "inet", "privatius_webgw"])
+    z = {}
+    for l in out.splitlines():
+        m = re.search(r"counter packets (\d+)", l)
+        if not m:
+            continue
+        if 'oifname "lo"' in l:
+            z["lo"] = int(m.group(1))
+        elif "daddr {" in l:
+            z["intern"] = z.get("intern", 0) + int(m.group(1))
+        elif l.strip().startswith("counter packets"):
+            z["sonst"] = int(m.group(1))
+    return z
+
+
+# --- Ereignisse (einmalig melden) -----------------------------------------------------------------------
+def schluessel_namen():
+    rc, out, _ = run(["ssh-keygen", "-lf", "/root/.ssh/authorized_keys"])
+    namen = {}
+    for l in out.splitlines():
+        t = l.split()
+        if len(t) >= 3:
+            namen[t[1]] = t[2]
+    return namen
+
+
+def ereignisse(c, st, seit, pod, mel):
+    jetzt = time.time()
+    # SSH: neue Sitzungen (gleicher Schlüssel + IP nach >60 Min Pause), Fremde, Fehlversuche zählen
+    namen = schluessel_namen()
+    letzte = st.setdefault("ssh_letzte", {})
+    fehl = 0
+    for l in journal(["-u", "sshd"], seit):
+        m = re.search(r"Accepted (\S+) for (\S+) from (\S+) port \d+ [^\s:]+(?:: \S+ (\S+))?", l)
+        if m:
+            art, user, ip, fp = m.groups()
+            name = namen.get(fp or "", None)
+            k = f"{fp}|{ip}"
+            if art == "password" and user in c.get("ssh_passwort_erlaubt", []):
+                if jetzt - letzte.get(k, 0) > c["ssh_session_gap_min"] * 60:
+                    mel.add("warn", f"SSH-Anmeldung als {user} mit Passwort von {ip}")
+            elif art != "publickey" or not name:
+                mel.add("alarm", f"SSH-Anmeldung als {user} von {ip} mit {art} "
+                                 f"({'unbekannter Schlüssel' if art == 'publickey' else 'ohne Schlüssel'})")
+            elif jetzt - letzte.get(k, 0) > c["ssh_session_gap_min"] * 60:
+                mel.add("info", f"SSH-Anmeldung als {user} mit Schlüssel {name} von {ip}")
+            letzte[k] = jetzt
+        elif re.search(r"Failed |Invalid user|authentication failure|Connection closed by authenticating", l):
+            fehl += 1
+    st["ssh_letzte"] = {k: v for k, v in letzte.items() if jetzt - v < 7 * 86400}
+    zaehle(st, "ssh_fehl", fehl)
+    # authorized_keys / sshd-Konfiguration geändert
+    h = hashlib.sha256()
+    for f in sorted(["/root/.ssh/authorized_keys"] + glob.glob("/etc/ssh/sshd_config.d/*") + ["/etc/ssh/sshd_config"]):
+        try:
+            h.update(f.encode() + open(f, "rb").read())
+        except OSError:
+            pass
+    if st.get("ssh_hash") and st["ssh_hash"] != h.hexdigest():
+        mel.add("alarm", "SSH-Schlüssel oder SSH-Konfiguration wurden geändert")
+    st["ssh_hash"] = h.hexdigest()
+    # Firewall-Drops von hermes (Kernel-Log)
+    ziele = {}
+    for l in journal(["-k", "--grep", "privatius-egress-drop"], seit):
+        d, port = re.search(r"DST=(\S+)", l), re.search(r"DPT=(\d+)", l)
+        if d:
+            k = f"{d.group(1)}:{port.group(1) if port else '?'}"
+            ziele[k] = ziele.get(k, 0) + 1
+    gemeldet = st.setdefault("drop_gemeldet", {})
+    neu = {k: n for k, n in ziele.items() if jetzt - gemeldet.get(k, 0) > 6 * 3600}
+    if neu:
+        mel.add("warn", "Firewall hat Verbindungen von hermes blockiert: "
+                + ", ".join(f"{k} ({n}×)" for k, n in sorted(neu.items(), key=lambda x: -x[1])[:6]))
+        for k in neu:
+            gemeldet[k] = jetzt
+    st["drop_gemeldet"] = {k: v for k, v in gemeldet.items() if jetzt - v < 86400}
+    zaehle(st, "drops", sum(ziele.values()))
+    # Zähler im Pod und beim web-gateway (Rückgang = Neustart, dann neu zählen)
+    alt = st.get("zaehler", {})
+    neu_z = {}
+    if pod is not None:
+        neu_z.update({f"pod:{k}": v for k, v in pod.items()})
+    neu_z.update({f"webgw:{k}": v for k, v in webgw_zaehler().items()})
+    # Hermes versucht nach jedem Neustart einige Verbindungen nach außen (Update-Prüfung u. ä.), die geblockt
+    # werden: deshalb Warnung, höchstens alle 6 h, Summe im Lagebericht
+    texte = {"pod:hermes_netz": ("warn", "Hermes-Container: Verbindungsversuche nach außen blockiert (nach einem "
+                                         "Neustart von Hermes normal, sonst prüfen)"),
+             "pod:signalcli_direkt": ("warn", "Ein Container hat versucht, signal-cli am Filter vorbei zu erreichen"),
+             "webgw:intern": ("warn", "web-gateway: Zugriff auf interne Adressen blockiert"),
+             "webgw:lo": ("warn", "web-gateway: Zugriff auf den Server selbst blockiert")}
+    for k, v in neu_z.items():
+        d = v - alt.get(k, 0) if v >= alt.get(k, 0) else v
+        if k in alt and d > 0 and k in texte:
+            lv, t = texte[k]
+            zaehle(st, k, d)
+            if jetzt - st.setdefault("zaehler_gemeldet", {}).get(k, 0) > 6 * 3600:
+                mel.add(lv, f"{t} ({d} Pakete)")
+                st["zaehler_gemeldet"][k] = jetzt
+        if k == "webgw:sonst" and k in alt and d > 0:
+            zaehle(st, "webgw_sonst", d)
+    st["zaehler"] = neu_z
+    # Speicher-Engpass: OOM-Killer
+    for l in journal(["-k", "--grep", "Out of memory: Killed process"], seit):
+        m = re.search(r"Killed process \d+ \((\S+)\)", l)
+        mel.add("alarm", f"Speicher voll: Kernel hat Prozess {m.group(1) if m else '?'} beendet")
+    # Mail: Versand gescheitert
+    for l in journal(["_UID=993", "--grep", "mail_versand_fehler"], seit):
+        mel.add("warn", "E-Mail-Versand fehlgeschlagen (SMTP)")
+    # Mistral nicht erreichbar / Fehler häufen sich
+    n = len(journal(["_UID=993", "--grep", "upstream error|upstream nicht erreichbar"], seit))
+    if n >= 3:
+        mel.add("warn", f"llmproxy: {n} Fehler von Mistral seit der letzten Prüfung")
+
+
+# === 1.2.0 (2026-12-14): Abläufe, Erreichbarkeit, NetBird, Prognose, Verlauf, Images, Wartung, Neustart, Abgleich ===
+WARTUNG = os.path.join(STATE_DIR, "wartung_bis")            # Wartungsmodus aicore (TUI): Inhalt = Ende (Unix-Zeit)
+NEUSTART_MARKER = os.path.join(STATE_DIR, "neustart-geplant")
+ABGLEICH_GIT = os.path.join(STATE_DIR, "abgleich.git")
+WOCHENTAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+FUNKEN = "▁▂▃▄▅▆▇█"
+
+
+def wartung_bis():
+    try:
+        t = float(open(WARTUNG).read().strip())
+        return t if t > time.time() else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def linreg_tage(pts, frei, now, fenster=7 * 86400, min_spanne=86400):
+    """Lineare Regression über belegten Platz -> Tage bis voll (None = kein Wachstum / zu wenig Daten)."""
+    pts = [(t, u) for t, u in pts if now - t <= fenster]
+    if len(pts) < 6 or pts[-1][0] - pts[0][0] < min_spanne:
+        return None
+    n = len(pts)
+    mt, mu = sum(t for t, _ in pts) / n, sum(u for _, u in pts) / n
+    var = sum((t - mt) ** 2 for t, _ in pts)
+    if var <= 0:
+        return None
+    slope = sum((t - mt) * (u - mu) for t, u in pts) / var
+    if slope <= 0:
+        return None
+    tage = frei / slope / 86400
+    return round(tage, 1) if tage < 365 else None
+
+
+def funken(werte):
+    w = [x for x in werte if x is not None]
+    if not w:
+        return ""
+    lo, hi = min(w), max(w)
+    return "".join(" " if x is None else FUNKEN[0 if hi == lo else int((x - lo) / (hi - lo) * 7)] for x in werte)
+
+
+def zahl(x, d=1):
+    return f"{x:.{d}f}".replace(".", ",")
+
+
+# --- Abläufe (Schlüssel, Zertifikate, eigene Einträge) ---
+def tls_ende(host, port):
+    try:
+        r = subprocess.run(["openssl", "s_client", "-connect", f"{host}:{port}", "-servername", host],
+                           capture_output=True, timeout=20, stdin=subprocess.DEVNULL, cwd="/")
+        r2 = subprocess.run(["openssl", "x509", "-noout", "-enddate"], input=r.stdout, capture_output=True, timeout=10)
+        m = re.search(rb"notAfter=(.+)", r2.stdout)
+        return time.mktime(time.strptime(m.group(1).decode().strip().replace("  ", " "), "%b %d %H:%M:%S %Y %Z")) \
+            - time.timezone if m else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def gpg_abläufe():
+    """Ablauf der in rpm importierten Paketschlüssel (pub und Unterschlüssel; frühester zählt)."""
+    import tempfile
+    rc, out, _ = run(["rpm", "-q", "gpg-pubkey"], 60)
+    erg = []
+    with tempfile.TemporaryDirectory() as home:
+        for k in out.split():
+            rc, armor, _ = run(["rpm", "-q", k, "--qf", "%{DESCRIPTION}"], 30)
+            try:
+                r = subprocess.run(["gpg", "--homedir", home, "--batch", "--with-colons", "--show-keys"],
+                                   input=armor, capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            enden, name = [], None
+            for l in r.stdout.splitlines():
+                t = l.split(":")
+                if t[0] in ("pub", "sub") and len(t) > 6 and t[6].isdigit():
+                    enden.append(int(t[6]))
+                elif t[0] == "uid" and name is None and len(t) > 9:
+                    name = "Paketschlüssel " + kurz(t[9].replace("\\x3a", ":"), 50)
+            if enden:
+                erg.append((name or k, min(enden)))
+    return erg
+
+
+def abläufe(c, st, neu=False):
+    """-> [[name, ende_ts, quelle]], höchstens alle 6 h neu ermittelt."""
+    cache = st.get("ablauf_cache") or {}
+    if not neu and time.time() - cache.get("ts", 0) < 6 * 3600:
+        return cache.get("liste", [])
+    liste = []
+    for e in c.get("ablauf") or []:
+        try:
+            liste.append([kurz(e["name"], 60), time.mktime(time.strptime(e["datum"], "%Y-%m-%d")), "eigener Eintrag"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    for n, e in gpg_abläufe():
+        liste.append([n, e, "Paketquelle"])
+    ziele = list(c.get("tls_pruefen") or [])
+    for e in c.get("erreichbar") or []:
+        u = urllib.parse.urlsplit(e.get("url", ""))
+        if u.scheme == "https" and u.hostname:
+            ziele.append(f"{u.hostname}:{u.port or 443}")
+    for z in dict.fromkeys(ziele):
+        h, _, p = z.rpartition(":")
+        e = tls_ende(h or z, int(p) if p.isdigit() else 443)
+        liste.append([f"Zertifikat {z}", e, "TLS"] if e else [f"Zertifikat {z}", None, "TLS (nicht lesbar)"])
+    st["ablauf_cache"] = {"ts": time.time(), "liste": liste}
+    return liste
+
+
+def ablauf_probleme(c, st, p):
+    jetzt = time.time()
+    for name, ende, quelle in abläufe(c, st):
+        if ende is None:
+            p[f"ablauf:{name}"] = ("warn", f"{name}: Ablaufdatum nicht lesbar ({quelle})")
+            continue
+        tage = (ende - jetzt) / 86400
+        datum = time.strftime("%d.%m.%Y", time.localtime(ende))
+        if tage < 0:
+            p[f"ablauf:{name}"] = ("alarm", f"{name} ist am {datum} abgelaufen")
+        elif tage <= c["ablauf_alarm_tage"]:
+            p[f"ablauf:{name}"] = ("alarm", f"{name} läuft in {tage:.0f} Tagen ab ({datum})")
+        elif tage <= c["ablauf_warn_tage"]:
+            p[f"ablauf:{name}"] = ("warn", f"{name} läuft in {tage:.0f} Tagen ab ({datum})")
+
+
+# --- Erreichbarkeit (Webseiten/Dienste, Sicht von außen) ---
+def erreichbar_probleme(c, st, p):
+    fehl = st.setdefault("erreichbar_fehl", {})
+    langsam = st.setdefault("erreichbar_langsam", {})
+    werte = st.setdefault("erreichbar_werte", {})
+    namen = set()
+    for e in c.get("erreichbar") or []:
+        name, url = kurz(e.get("name") or e.get("url"), 40), e.get("url", "")
+        if not url.startswith(("https://", "http://")):
+            continue
+        namen.add(name)
+        t0, grund, ms = time.time(), None, None
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "privatius-health/" + VERSION})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=20) as r:
+                r.read(65536)
+                code = r.status
+            ms = int((time.time() - t0) * 1000)
+            if code >= 400:
+                grund = f"HTTP {code}"
+        except urllib.error.HTTPError as x:
+            grund = f"HTTP {x.code}"
+        except Exception as x:                       # noqa: BLE001
+            grund = kurz(getattr(x, "reason", None) or type(x).__name__, 60)
+        werte[name] = [int(time.time()), grund is None, ms]
+        if grund:
+            fehl[name] = fehl.get(name, 0) + 1
+            if fehl[name] >= 2:
+                p[f"web:{name}"] = ("warn", f"{name} nicht erreichbar ({grund}, {url})")
+            continue
+        fehl[name] = 0
+        if ms and ms > int(e.get("max_ms") or 3000):
+            langsam[name] = langsam.get(name, 0) + 1
+            if langsam[name] >= 3:
+                p[f"web_langsam:{name}"] = ("info", f"{name} antwortet langsam ({ms} ms)")
+        else:
+            langsam[name] = 0
+    for d in (fehl, langsam, werte):
+        for k in [k for k in d if k not in namen]:
+            d.pop(k)
+
+
+# --- NetBird-Geräte ---
+def netbird_probleme(c, st, p):
+    wichtig = c.get("netbird_wichtig") or []
+    weg = st.setdefault("nb_weg", {})
+    if not wichtig:
+        weg.clear()
+        return
+    rc, out, _ = run(["netbird", "status", "--json"], 30)
+    try:
+        peers = {x["fqdn"].split(".")[0]: x for x in json.loads(out)["peers"]["details"]}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        p["netbird"] = ("warn", "NetBird-Status nicht lesbar (läuft netbird?)")
+        return
+    jetzt = time.time()
+    for n in wichtig:
+        x = peers.get(n)
+        if not x:
+            p[f"nb:{n}"] = ("warn", f"NetBird: Gerät {n} ist nicht (mehr) im Netz eingetragen")
+            continue
+        ip = str(x.get("netbirdIp", "")).split("/")[0]
+        rc, _, _ = run(["ping", "-c", "2", "-W", "3", "-q", ip], 20)
+        if rc == 0:
+            weg.pop(n, None)
+            continue
+        seit = weg.setdefault(n, jetzt)
+        if jetzt - seit >= c["netbird_max_min"] * 60:
+            p[f"nb:{n}"] = ("warn", f"NetBird: {n} seit {(jetzt - seit) / 60:.0f} min nicht erreichbar")
+    for k in [k for k in weg if k not in wichtig]:
+        weg.pop(k)
+
+
+# --- Prognose Platte aicore + Verlauf (stündlich) ---
+def platten():
+    gesehen, out = set(), []
+    for pfad in ("/", "/srv", "/var"):
+        try:
+            dev = os.stat(pfad).st_dev
+        except OSError:
+            continue
+        if dev not in gesehen:
+            gesehen.add(dev)
+            out.append((pfad, shutil.disk_usage(pfad)))
+    return out
+
+
+def stuendlich(c, st, p):
+    jetzt = time.time()
+    neu = jetzt - st.get("stunde_ts", 0) >= 3500
+    vh = st.setdefault("platte_verlauf", {})
+    prog = {}
+    for pfad, du in platten():
+        h = vh.setdefault(pfad, [])
+        if neu:
+            h.append([int(jetzt), du.used // 1024])
+        vh[pfad] = h = [x for x in h if jetzt - x[0] <= 14 * 86400]
+        vt = linreg_tage(h, du.free // 1024, jetzt)
+        prog[pfad] = vt
+        schwelle = c["prognose_tage"] * (1.5 if f"prognose:{pfad}" in st.get("probleme", {}) else 1)
+        if vt is not None and vt < schwelle:
+            p[f"prognose:{pfad}"] = ("warn", f"Platte {pfad} voll in etwa {max(vt, 0.5):.0f} Tagen "
+                                             f"({du.used * 100 / du.total:.0f} %, {du.free / 1e9:.0f} GB frei)")
+    st["prognose"] = prog
+    if neu:
+        st["stunde_ts"] = jetzt
+        mi = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if len(l.split()) >= 2}
+        du = shutil.disk_usage("/")
+        w = st.setdefault("werte", [])
+        w.append([int(jetzt), round(os.getloadavg()[1], 2),
+                  round(100 - mi.get("MemAvailable", 0) * 100 / max(1, mi.get("MemTotal", 1)), 1),
+                  round(du.used * 100 / du.total, 1)])
+        st["werte"] = [x for x in w if jetzt - x[0] <= 8 * 86400]
+
+
+def tagesmittel(werte, idx, tage=7):
+    out = []
+    heute = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
+    for i in range(tage - 1, -1, -1):
+        a, b = heute - i * 86400, heute - (i - 1) * 86400
+        v = [x[idx] for x in werte if a <= x[0] < b]
+        out.append(sum(v) / len(v) if v else None)
+    return out
+
+
+# --- Container-Images (Docker Hub): gibt es ein neueres? ---
+def quadlet_images():
+    """-> {image: [user, ...]} für Images aus einer Registry (nicht localhost/)."""
+    import pwd
+    out = {}
+    dateien = [(f, f.split("/")[5]) for f in glob.glob("/etc/containers/systemd/users/*/*.container")]
+    dateien += [(f, None) for f in glob.glob("/home/*/.config/containers/systemd/*.container")]
+    for f, uid in dateien:
+        try:
+            user = pwd.getpwuid(int(uid)).pw_name if uid else pwd.getpwuid(os.stat(f).st_uid).pw_name
+            for l in open(f):
+                m = re.match(r"\s*Image\s*=\s*(\S+)", l)
+                if m and not m.group(1).startswith("localhost/"):
+                    out.setdefault(m.group(1), [])
+                    if user not in out[m.group(1)]:
+                        out[m.group(1)].append(user)
+        except (OSError, KeyError, ValueError):
+            pass
+    return out
+
+
+def hub_digest(image):
+    m = re.fullmatch(r"(?:docker\.io/)?([a-z0-9._/-]+?)(?::([A-Za-z0-9._-]+))?", image)
+    if not m or (image.count("/") >= 1 and "." in image.split("/")[0] and not image.startswith("docker.io/")):
+        return None
+    repo, tag = m.group(1), m.group(2) or "latest"
+    if "/" not in repo:
+        repo = "library/" + repo
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with op.open(f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull", timeout=20) as r:
+        tok = json.loads(r.read(65536))["token"]
+    req = urllib.request.Request(f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}", method="HEAD", headers={
+        "Authorization": f"Bearer {tok}",
+        "Accept": ", ".join(["application/vnd.oci.image.index.v1+json",
+                             "application/vnd.docker.distribution.manifest.list.v2+json",
+                             "application/vnd.docker.distribution.manifest.v2+json",
+                             "application/vnd.oci.image.manifest.v1+json"])})
+    with op.open(req, timeout=20) as r:
+        return r.headers.get("Docker-Content-Digest")
+
+
+def images_pruefen(c, st, mel, immer=False):
+    if not c.get("images_pruefen", True):
+        return
+    if not immer and time.time() - st.get("images_ts", 0) < 86400:
+        return
+    st["images_ts"] = time.time()
+    import pwd
+    ergebnis, gemeldet = [], st.setdefault("image_gemeldet", {})
+    for img, users in sorted(quadlet_images().items()):
+        try:
+            fern = hub_digest(img)
+        except Exception as e:                       # noqa: BLE001
+            ergebnis.append([img, users, None, kurz(type(e).__name__, 40)])
+            continue
+        if not fern:
+            ergebnis.append([img, users, None, "keine Docker-Hub-Adresse"])
+            continue
+        aktuell = True
+        for u in users:
+            try:
+                uid = pwd.getpwnam(u).pw_uid
+            except KeyError:
+                continue
+            rc, out, _ = als_user(u, uid, ["podman", "image", "inspect", "--format", "{{json .RepoDigests}}", img])
+            if rc == 0 and fern not in out:
+                aktuell = False
+        ergebnis.append([img, users, aktuell, None])
+        if not aktuell and gemeldet.get(img) != fern:
+            mel.add("info", f"Neues Container-Image verfügbar: {img} (Benutzer {', '.join(users)}). "
+                            "Aktualisieren: sudo privatius → Stack → Images")
+            gemeldet[img] = fern
+    st["images"] = {"ts": int(time.time()), "liste": ergebnis}
+
+
+# --- Fehler im Journal (Tageszusammenfassung) ---
+def fehler_zusammenfassung(st):
+    rc, out, _ = run(["journalctl", "--no-pager", "-q", "-p", "3", "--since", "-24h", "-o", "json", "-n", "5000",
+                      "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM"], 120)
+    gruppen = {}
+    for l in out.splitlines():
+        try:
+            d = json.loads(l)
+        except ValueError:
+            continue
+        msg = d.get("MESSAGE")
+        if isinstance(msg, list):
+            msg = bytes(msg).decode("utf-8", "replace")
+        if re.search(r"\b(INFO|DEBUG|NOTICE|TRACE)\b|level=(info|debug)", str(msg)[:80], re.I):
+            continue                      # Container schreiben stderr mit Priorität "err", auch für Infos
+        wer = d.get("_SYSTEMD_USER_UNIT") or d.get("SYSLOG_IDENTIFIER") or d.get("_SYSTEMD_UNIT") or d.get("_COMM") or "?"
+        norm = re.sub(r"\b(0x)?[0-9a-f]{6,}\b|\d+", "#", kurz(msg, 200))[:90]
+        k = hashlib.sha1(f"{wer}|{norm}".encode()).hexdigest()[:12]
+        g = gruppen.setdefault(k, {"wer": kurz(wer, 40), "text": kurz(msg, 110), "n": 0})
+        g["n"] += 1
+    bekannt = st.setdefault("fehler_muster", {})
+    jetzt = time.time()
+    neu = [g for k, g in gruppen.items() if k not in bekannt] if bekannt else []   # erster Lauf: alles bekannt
+    for k in gruppen:
+        bekannt[k] = jetzt
+    st["fehler_muster"] = {k: v for k, v in bekannt.items() if jetzt - v < 30 * 86400}
+    if not gruppen:
+        return ["Fehler im Journal 24 h: keine"]
+    z = [f"Fehler im Journal 24 h: {sum(g['n'] for g in gruppen.values())} Einträge, {len(gruppen)} Arten, "
+         f"{len(neu)} davon neu"]
+    zeigen = sorted(neu, key=lambda g: -g["n"])[:3] or sorted(gruppen.values(), key=lambda g: -g["n"])[:3]
+    for g in zeigen:
+        z.append(f"  {'neu: ' if g in neu else ''}{g['wer']}: {g['text']} ({g['n']}×)")
+    return z
+
+
+# --- Abgleich Server <-> Repo (wöchentlich, read-only Deploy-Key) ---
+def abgleich(c):
+    """-> dict(abweichend=[...], fehlt=[...], geprueft=n) oder dict(fehler=...)."""
+    a = c.get("abgleich") or {}
+    key = a.get("schluessel", "/root/.ssh/privatius-abgleich")
+    if not os.path.exists(key):
+        return {"fehler": f"kein Repo-Schlüssel ({key}) — siehe README „Abgleich“"}
+    kh = os.path.join(STATE_DIR, "github_known_hosts")
+    env = {"PATH": "/usr/sbin:/usr/bin", "HOME": "/root",
+           "GIT_SSH_COMMAND": f"ssh -i {key} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes "
+                              f"-o UserKnownHostsFile={kh}"}
+    if not os.path.isdir(ABGLEICH_GIT):
+        rc, _, err = run(["git", "clone", "--quiet", "--mirror", a.get("repo"), ABGLEICH_GIT], 180, env)
+    else:
+        rc, _, err = run(["git", "-C", ABGLEICH_GIT, "fetch", "--quiet", "--prune", "origin"], 180, env)
+    if rc != 0:
+        return {"fehler": "Repo nicht abrufbar: " + kurz(err, 120)}
+    zweig, basis = a.get("zweig", "master"), a.get("pfad", "container-stack").strip("/")
+    rc, out, err = run(["git", "-C", ABGLEICH_GIT, "ls-tree", "-r", zweig, basis + "/"], 60)
+    if rc != 0:
+        return {"fehler": kurz(err, 120)}
+    ign = [re.compile(x) for x in a.get("ignorieren", [])]
+    abw, fehlt, n = [], [], 0
+    for l in out.splitlines():
+        meta, _, pfad = l.partition("\t")
+        teile = meta.split()
+        if len(teile) < 3 or teile[1] != "blob":
+            continue
+        rel = pfad[len(basis) + 1:]
+        if any(x.search(rel) for x in ign):
+            continue
+        ziel = "/" + rel
+        n += 1
+        if not os.path.isfile(ziel):
+            fehlt.append(ziel)
+            continue
+        rc, h, _ = run(["git", "hash-object", "--no-filters", ziel], 30)
+        if h.strip() != teile[2]:
+            abw.append(ziel)
+    return {"abweichend": abw, "fehlt": fehlt, "geprueft": n}
+
+
+def abgleich_zeilen(c):
+    r = abgleich(c)
+    if r.get("fehler"):
+        return [f"Abgleich mit GitHub: {r['fehler']}"]
+    z = [f"Abgleich mit GitHub: {r['geprueft']} Dateien, {len(r['abweichend'])} abweichend, {len(r['fehlt'])} fehlen"]
+    if r["abweichend"]:
+        z.append("  abweichend: " + ", ".join(r["abweichend"][:8]) + (" …" if len(r["abweichend"]) > 8 else ""))
+    if r["fehlt"]:
+        z.append("  fehlt: " + ", ".join(r["fehlt"][:5]) + (" …" if len(r["fehlt"]) > 5 else ""))
+    return z
+
+
+# --- geplanter Neustart nach Updates (Timer täglich 04:30, wirkt nur an konfigurierten Tagen) ---
+def neustart_noetig():
+    rc, _, _ = run(["dnf", "-q", "needs-restarting", "-r"], 120)
+    return rc == 1
+
+
+def neustart():
+    c, st = cfg(), laden()
+    a = c.get("auto_neustart") or {}
+    tag = WOCHENTAGE[time.localtime().tm_wday]
+    if not a.get("aktiv") or tag not in (a.get("tage") or []):
+        print("Neustart: nicht aktiv oder nicht heute")
+        return
+    if not neustart_noetig():
+        print("Neustart: nicht nötig")
+        return
+    grund = None
+    try:
+        if json.load(open(GALARM_STATUS)).get("offen"):
+            grund = "ein GroupAlarm-Alarm ist offen"
+    except (OSError, ValueError):
+        pass
+    if wartung_bis():
+        grund = "Wartungsmodus ist aktiv"
+    if grund:
+        broker(f"Server: geplanter Neustart nach Updates verschoben — {grund}.", "info")
+        return
+    if TEST:
+        print("TEST: würde jetzt neu starten")
+        return
+    with open(NEUSTART_MARKER, "w") as f:
+        f.write(str(time.time()))
+    broker("Server: Neustart nach Updates (geplant) in 1 Minute. Danach kommt eine Rückmeldung.", "info")
+    run(["shutdown", "-r", "+1", "privatius-health: geplanter Neustart nach Updates"])
+
+
+def neustart_rueckmeldung(st, mel, probleme):
+    try:
+        t = float(open(NEUSTART_MARKER).read().strip())
+    except (OSError, ValueError):
+        return
+    boot = time.time() - float(open("/proc/uptime").read().split()[0])
+    if boot > t:
+        offen = [x[1] for k, x in probleme.items() if k != "reboot"]
+        mel.add("warn" if offen else "info", "Neustart nach Updates erledigt" + (
+            ". Offen: " + "; ".join(offen) if offen else ", alles läuft."))
+        os.unlink(NEUSTART_MARKER)
+    elif time.time() - t > 1800:
+        mel.add("warn", "Geplanter Neustart nach Updates hat nicht stattgefunden")
+        os.unlink(NEUSTART_MARKER)
+
+
+def platzhalter_probleme(c, st, p):
+    """Repo-Fassungen enthalten statt Nummern Platzhalter (<BESITZER_NUMMER> …). Landet so eine Datei auf dem
+    Server, nimmt Hermes keine Nachrichten mehr an (passiert am 14.12. beim Deploy von hermes-agent.container)."""
+    dateien = glob.glob("/home/*/.config/containers/systemd/*") + glob.glob("/etc/containers/systemd/users/*/*") \
+        + glob.glob("/srv/hermes-stack/*.json") + glob.glob("/srv/hermes-stack/.env") + glob.glob("/etc/privatius/**/*", recursive=True) \
+        + ["/srv/hermes-stack/data/hermes/config.yaml"]
+    for f in dateien:
+        try:
+            if os.path.isfile(f) and os.path.getsize(f) < 2_000_000 and re.search(rb"<BESITZER[_A-Z]*>|<NUMMER>|<SIGNAL_NR>", open(f, "rb").read()):
+                p[f"platzhalter:{f}"] = ("alarm", f"Platzhalter statt echter Nummer in {f} — Repo-Fassung aufgespielt?")
+        except OSError:
+            pass
+
+
+def zusatz(c, st, p, mel):
+    """Alle Erweiterungen 1.2.0; jede einzeln abgesichert, damit ein Fehler die Überwachung nicht stoppt."""
+    for f in (ablauf_probleme, erreichbar_probleme, netbird_probleme, stuendlich, platzhalter_probleme):
+        try:
+            f(c, st, p)
+        except Exception as e:                       # noqa: BLE001
+            p[f"intern:{f.__name__}"] = ("warn", f"privatius-health: {f.__name__} fehlgeschlagen ({type(e).__name__})")
+    try:
+        images_pruefen(c, st, mel)
+    except Exception as e:                           # noqa: BLE001
+        print(f"images_pruefen: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+# --- Modi -----------------------------------------------------------------------------------------------
+def check():
+    c, st = cfg(), laden()
+    erster = not st
+    jetzt = time.time()
+    seit = st.get("letzter_lauf", jetzt - 300)
+    mel = Melder(st, c)
+    st["_ereignisse"] = []
+    st["_reboot_pruefen"] = jetzt - st.get("reboot_geprueft", 0) > 3600
+    probleme, pod = zustaende(c, st)
+    if st["_reboot_pruefen"]:
+        st["reboot_geprueft"] = jetzt
+    elif "reboot" in st.get("probleme", {}):
+        probleme["reboot"] = tuple(st["probleme"]["reboot"][:2])
+    zusatz(c, st, probleme, mel)
+    for lv, t in st.pop("_ereignisse"):
+        mel.add(lv, t)
+    neustart_rueckmeldung(st, mel, probleme)
+    w = wartung_bis()
+    if st.get("wartung_war") and not w:
+        mel.add("warn" if probleme else "info", "Wartungsmodus vorbei. " + (
+            "Offen: " + "; ".join(t for _, t in probleme.values()) if probleme else "Alles in Ordnung."))
+    st["wartung_war"] = bool(w)
+    st.pop("_reboot_pruefen", None)
+    ereignisse(c, st, seit, pod, mel)
+    alt = st.get("probleme", {})
+    if erster:
+        mel.items = []
+        txt = "Überwachung aktiv (privatius-health %s, alle 5 Min., Lagebericht 08:00)." % VERSION
+        if probleme:
+            txt += " Offen: " + "; ".join(t for _, t in probleme.values())
+        mel.add("info", txt)
+    else:
+        for k, (lv, t) in probleme.items():
+            a = alt.get(k)
+            if a is None or LEVEL_RANG[lv] > LEVEL_RANG[a[0]]:
+                mel.add(lv, t)
+            elif lv == "alarm" and jetzt - a[2] > c["erinnern_h"] * 3600:
+                mel.add(lv, "weiterhin: " + t)
+        for k, a in alt.items():
+            if k not in probleme and k != "reboot":
+                mel.add("info", "wieder in Ordnung: " + a[1])
+    neu = {}
+    for k, (lv, t) in probleme.items():
+        a = alt.get(k)
+        erinnert = a[2] if a and not (lv == "alarm" and jetzt - a[2] > c["erinnern_h"] * 3600) else jetzt
+        neu[k] = [lv, t, erinnert]
+    st["probleme"] = neu
+    # Signal-Weg kaputt? -> Mail
+    if any(k.startswith("signal:") for k in probleme) and not any(k.startswith("signal:") for k in alt):
+        mail_fallback(st, c, "privatius-aicore: Signal-Meldungen kommen nicht an",
+                      "\n".join(t for k, (_, t) in probleme.items() if k.startswith("signal:")))
+    mel.senden()
+    st["letzter_lauf"] = jetzt
+    if not TEST:
+        speichern(st)
+
+
+def ledger_abfrage(sql, args):
+    for db in glob.glob(f"{LEDGER}/*.db"):
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            rows = con.execute(sql, args).fetchall()
+            con.close()
+            return rows
+        except sqlite3.Error:
+            pass
+    return []
+
+
+def ledger_kosten(tag):
+    kosten = 0.0
+    for db in glob.glob(f"{LEDGER}/*.db") + glob.glob(f"{LEDGER}/*.sqlite"):
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            kosten += con.execute("SELECT COALESCE(SUM(cost_eur),0) FROM usage_v2 WHERE day=?", (tag,)).fetchone()[0]
+            con.close()
+        except sqlite3.Error:
+            pass
+    return kosten
+
+
+def bericht():
+    c, st = cfg(), laden()
+    jetzt = time.time()
+    z = []
+    pr = st.get("probleme", {})
+    z.append("Alles in Ordnung." if not pr else "Offen: " + "; ".join(v[1] for v in pr.values()))
+    rc, out, _ = run(["uptime", "-p"])
+    du = shutil.disk_usage("/")
+    st.setdefault("platte", {})[time.strftime("%Y-%m-%d")] = round(du.used / 1e9, 1)
+    st["platte"] = dict(sorted(st["platte"].items())[-14:])
+    mi = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if len(l.split()) >= 2}
+    z.append(f"Laufzeit {out.strip().removeprefix('up ')}, Platte {du.used * 100 / du.total:.0f} %, "
+             f"RAM frei {mi['MemAvailable'] * 100 / mi['MemTotal']:.0f} %, "
+             f"Swap {max(0, mi.get('SwapTotal', 0) - mi.get('SwapFree', 0)) / 1048576:.1f}/{mi.get('SwapTotal', 0) / 1048576:.0f} GB")
+    gestern = time.strftime("%Y-%m-%d", time.localtime(jetzt - 86400))
+    z.append(f"Kosten Mistral gestern: {ledger_kosten(gestern):.2f} EUR")
+    namen = schluessel_namen()
+    anm = {}
+    for l in journal(["-u", "sshd"], jetzt - 86400):
+        m = re.search(r"Accepted (\S+) for \S+ from \S+ port \d+ [^\s:]+(?:: \S+ (\S+))?", l)
+        if m:
+            n = namen.get(m.group(2) or "") or ("Passwort" if m.group(1) == "password" else "unbekannt")
+            anm[n] = anm.get(n, 0) + 1
+    z.append("SSH 24 h: " + (", ".join(f"{k} {v}×" for k, v in anm.items()) or "keine Anmeldungen")
+             + f"; {st.get('ssh_fehl_heute', 0)} abgewiesene Versuche")
+    z.append(f"Firewall 24 h: hermes-Egress {st.get('drops_heute', 0)}, Hermes-Container "
+             f"{st.get('pod:hermes_netz_heute', 0)}, web-gateway intern {st.get('webgw:intern_heute', 0)}, "
+             f"andere Ports {st.get('webgw_sonst_heute', 0)} (Pakete blockiert)")
+    rc, out, _ = run(["journalctl", "--no-pager", "-q", "-o", "cat", "-u", "dnf-automatic", "--since", "-24h"])
+    upd = [l.strip() for l in out.splitlines() if re.search(r"^\s*(Upgrade|Install|Remove)\s+\d|rror|Fehler", l)]
+    z.append("Updates 24 h: " + (kurz("; ".join(upd), 160) if upd else "keine"))
+    if "reboot" in pr:
+        z.append("Neustart nötig (neuer Kernel/Bibliotheken)")
+    rc, out, _ = run(["systemctl", "show", "-p", "Result", "brain-sleep.service", "--value"])
+    z.append(f"Brain-Nachtlauf: {out.strip() or '?'}")
+    # 1.2.0
+    try:
+        z += fehler_zusammenfassung(st)
+    except Exception as e:                           # noqa: BLE001
+        z.append(f"Fehler-Zusammenfassung nicht möglich ({type(e).__name__})")
+    bald = sorted((x for x in (st.get("ablauf_cache") or {}).get("liste", []) if x[1] and x[1] - jetzt < 60 * 86400),
+                  key=lambda x: x[1])
+    if bald:
+        z.append("Läuft bald ab: " + ", ".join(f"{x[0]} in {(x[1] - jetzt) / 86400:.0f} T" for x in bald[:4]))
+    pg = {k: v for k, v in (st.get("prognose") or {}).items() if v is not None}
+    if pg:
+        z.append("Platte voll in: " + ", ".join(f"{k} ~{v:.0f} T" for k, v in pg.items()))
+    ew = st.get("erreichbar_werte") or {}
+    if ew:
+        z.append("Erreichbar: " + ", ".join(f"{k} {'✓ ' + str(v[2]) + ' ms' if v[1] else '✗'}" for k, v in ew.items()))
+    alt_img = [x[0].split("/")[-1] for x in (st.get("images") or {}).get("liste", []) if x[2] is False]
+    if alt_img:
+        z.append("Neuere Images verfügbar: " + ", ".join(alt_img))
+    if wartung_bis():
+        z.append("Wartungsmodus bis " + time.strftime("%H:%M", time.localtime(wartung_bis())))
+    if c.get("backup_marker"):
+        try:
+            alter = (jetzt - os.stat(c["backup_marker"]).st_mtime) / 3600
+            z.append(f"Backup: vor {alter:.0f} h" + (" — ZU ALT" if alter > c["backup_max_alter_h"] else ""))
+        except OSError:
+            z.append("Backup: KEINS gefunden")
+    else:
+        z.append("Backup: noch keins eingerichtet")
+    z.append("NOTAUS aktiv" if os.path.exists(KILLSWITCH) else "kein Notaus")
+    lv = "warn" if pr else "info"
+    text = "Lagebericht privatius-aicore:\n- " + "\n- ".join(z)
+    print(text)
+    if not broker(text, lv):
+        mail_fallback(st, c, "privatius-aicore: Lagebericht (Signal nicht erreichbar)", text)
+    for k in [k for k in st if k.endswith("_heute")]:
+        st[k] = 0
+    if not TEST:
+        speichern(st)
+
+
+def woche():
+    """Wochenbericht: was in den letzten 7 Tagen passiert ist."""
+    c, st = cfg(), laden()
+    jetzt = time.time()
+    seit = jetzt - 7 * 86400
+    z = []
+    # Störungen
+    v = [e for e in st.get("verlauf", []) if e[0] >= seit]
+    alarme = [e for e in v if e[1] == "alarm"]
+    warn = [e for e in v if e[1] == "warn"]
+    z.append(f"Meldungen: {len(alarme)} Alarme, {len(warn)} Warnungen, {len(v) - len(alarme) - len(warn)} Infos")
+    for e in alarme[-5:]:
+        z.append("  Alarm " + time.strftime("%a %H:%M", time.localtime(e[0])) + ": " + kurz(e[2], 120))
+    pr = st.get("probleme", {})
+    z.append("Jetzt offen: " + ("; ".join(x[1] for x in pr.values()) if pr else "nichts"))
+    # Neustarts, Abstürze
+    rc, out, _ = run(["journalctl", "--list-boots", "--no-pager", "-q"])
+    boots = 0
+    for l in out.splitlines():
+        m = re.search(r"\w{3} (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", l)
+        if m and time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) >= seit:
+            boots += 1
+    abst = len([e for e in v if "abgestürzt" in e[2]])
+    z.append(f"Server-Neustarts: {boots}, Container-Abstürze: {abst}")
+    # Hermes-Nutzung
+    chats, werkzeuge = 0, {}
+    try:
+        with open(GATEWAY_LOG, errors="replace") as f:
+            for l in f:
+                if "inbound message: platform=signal" in l:
+                    try:
+                        if time.mktime(time.strptime(l[:19], "%Y-%m-%d %H:%M:%S")) - time.timezone >= seit:
+                            chats += 1
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    try:
+        with open(f"{STACK}/data/hermes/logs/guard-audit.log", errors="replace") as f:
+            for l in f:
+                m = re.match(r"(\S{19}) tool (\S+)", l)
+                if m and time.mktime(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")) >= seit:
+                    werkzeuge[m.group(2)] = werkzeuge.get(m.group(2), 0) + 1
+    except OSError:
+        pass
+    top = ", ".join(f"{k} {n}×" for k, n in sorted(werkzeuge.items(), key=lambda x: -x[1])[:6])
+    z.append(f"Hermes: {chats} Nachrichten von dir" + (f"; Werkzeuge: {top}" if top else ""))
+    # Kosten
+    tag0 = time.strftime("%Y-%m-%d", time.localtime(seit))
+    rows = ledger_abfrage("SELECT endpoint, COUNT(*), COALESCE(SUM(cost_eur),0) FROM usage_v2 WHERE day>=? GROUP BY endpoint",
+                          (tag0,))
+    summe = sum(r[2] for r in rows)
+    monat = ledger_abfrage("SELECT COALESCE(SUM(cost_eur),0) FROM usage_v2 WHERE month=?", (time.strftime("%Y-%m"),))
+    teile = ", ".join(f"{r[0]} {r[1]}× {r[2]:.2f}" for r in sorted(rows, key=lambda r: -r[2]))
+    z.append(f"Mistral: {summe:.2f} EUR in 7 Tagen ({teile or 'keine Aufrufe'}); Monat bisher "
+             f"{(monat[0][0] if monat else 0):.2f} EUR")
+    # Mail
+    ev = {}
+    for l in journal(["_UID=993", "-t", "email-gateway"], seit):
+        m = re.search(r'"event":"([a-z_]+)"', l)
+        if m:
+            ev[m.group(1)] = ev.get(m.group(1), 0) + 1
+    z.append(f"Mail: {ev.get('mail_weitergegeben', 0)} empfangen, {ev.get('mail_ignoriert', 0)} verworfen, "
+             f"{ev.get('mail_freigabe_angefragt', 0)} Sende-Anfragen, {ev.get('mail_gesendet', 0)} gesendet, "
+             f"{ev.get('imap_fehler', 0)} Abruffehler")
+    # Brain
+    neu = best = verw = 0
+    for l in journal(["_UID=993", "--grep", '"episoden"'], seit):
+        m = re.search(r"(\{.*\})", l)
+        try:
+            d = json.loads(m.group(1)) if m else {}
+        except ValueError:
+            continue
+        neu, best, verw = neu + d.get("neu", 0), best + d.get("bestaetigt", 0), verw + d.get("verworfen", 0)
+    z.append(f"Gedächtnis (Nachtläufe): {neu} neue Fakten, {best} bestätigt, {verw} verworfen")
+    # SSH
+    namen = schluessel_namen()
+    anm = {}
+    for l in journal(["-u", "sshd"], seit):
+        m = re.search(r"Accepted (\S+) for \S+ from \S+ port \d+ [^\s:]+(?:: \S+ (\S+))?", l)
+        if m:
+            n = namen.get(m.group(2) or "") or ("Passwort" if m.group(1) == "password" else "unbekannt")
+            anm[n] = anm.get(n, 0) + 1
+    z.append("SSH: " + (", ".join(f"{k} {n}×" for k, n in anm.items()) or "keine Anmeldungen")
+             + f"; {st.get('ssh_fehl_woche', 0)} abgewiesene Versuche")
+    z.append(f"Firewall blockiert: hermes-Egress {st.get('drops_woche', 0)}, Hermes-Container "
+             f"{st.get('pod:hermes_netz_woche', 0)}, web-gateway intern {st.get('webgw:intern_woche', 0)} (Pakete)")
+    # Updates
+    rc, out, _ = run(["journalctl", "--no-pager", "-q", "-o", "cat", "-u", "dnf-automatic", "--since", "-7d"])
+    upd = {}
+    for l in out.splitlines():
+        m = re.match(r"\s*(Upgrade|Install|Remove)\s+(\d+) Package", l)
+        if m:
+            upd[m.group(1)] = upd.get(m.group(1), 0) + int(m.group(2))
+    z.append("Updates: " + (", ".join(f"{k} {n}" for k, n in upd.items()) if upd else "keine")
+             + ("; Neustart nötig" if "reboot" in pr else ""))
+    # Platte
+    du = shutil.disk_usage("/")
+    pv = st.get("platte", {})
+    alt = pv.get(time.strftime("%Y-%m-%d", time.localtime(seit)))
+    z.append(f"Platte: {du.used / 1e9:.1f} GB belegt ({du.used * 100 / du.total:.0f} %)"
+             + (f", {du.used / 1e9 - alt:+.1f} GB zur Vorwoche" if alt is not None else ""))
+    z.append("Backup: " + ("eingerichtet" if c.get("backup_marker") else "noch keins eingerichtet"))
+    # 1.2.0: Verlauf der Woche (Tagesmittel Mo..heute) als Funkenlinie
+    wv = st.get("werte") or []
+    if wv:
+        tage_ = [time.strftime("%a", time.localtime(jetzt - i * 86400))[:2] for i in range(6, -1, -1)]
+        for idx, name, einheit in ((1, "Last", ""), (2, "RAM belegt", " %"), (3, "Platte", " %")):
+            m = tagesmittel(wv, idx)
+            w_ = [x for x in m if x is not None]
+            if w_:
+                z.append(f"{name} 7 T ({tage_[0]}–{tage_[-1]}): {funken(m)}  {zahl(min(w_))}–{zahl(max(w_))}{einheit}")
+    kt = [ledger_kosten(time.strftime("%Y-%m-%d", time.localtime(jetzt - i * 86400))) for i in range(6, -1, -1)]
+    if any(kt):
+        z.append(f"Mistral je Tag: {funken(kt)}  {zahl(min(kt), 2)}–{zahl(max(kt), 2)} EUR")
+    try:
+        z += abgleich_zeilen(c)
+    except Exception as e:                           # noqa: BLE001
+        z.append(f"Abgleich mit GitHub: Fehler ({type(e).__name__})")
+    # 2026-12-05: web-gateway — neue Domains (Modus report) und Suche der letzten 7 Tage
+    try:
+        with open("/var/lib/webgw-state/domains-neu.json") as f:
+            dn = json.load(f)
+        doms = [d.get("domain") for d in dn.get("domains") or []][-15:]
+        z.append(f"Web: {dn.get('anzahl', 0)} neue Domains in {dn.get('tage', 7)} Tagen"
+                 + (": " + ", ".join(doms) if doms else ""))
+    except (OSError, ValueError):
+        z.append("Web: keine Domain-Übersicht (Modus report aus?)")
+    try:
+        cut, ok_n, err_n, ev = time.time() - 7 * 86400, 0, 0, {}
+        with open("/var/lib/webgw-state/audit.jsonl", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("ts", 0) < cut:
+                    continue
+                e = d.get("event")
+                if e in ("search", "recherche", "fetch", "fetch_denied", "dlp_block"):
+                    ev[e] = ev.get(e, 0) + 1
+                if e == "search":
+                    ok_n += 1
+                elif e == "search_error":
+                    err_n += 1
+        z.append(f"Web-Nutzung 7 Tage: {ev.get('search', 0)} Suchen ({err_n} Ausfälle), {ev.get('recherche', 0)} Recherchen, "
+                 f"{ev.get('fetch', 0)} Abrufe, {ev.get('fetch_denied', 0)} gesperrt, {ev.get('dlp_block', 0)} DLP")
+    except OSError:
+        pass
+    # 2026-12-05: Ergebnis des sonntäglichen Rücksicherungstests (privatius-restoretest, 06:00)
+    try:
+        with open("/var/lib/privatius-backup-pub/restoretest.json") as f:
+            rt = json.load(f)
+        wann = time.strftime("%d.%m. %H:%M", time.localtime(rt.get("ende") or rt.get("start") or 0))
+        if rt.get("ok"):
+            z.append(f"Rücksicherungstest {wann}: ok ({rt.get('dateien')} Dateien, {rt.get('mb')} MB, "
+                     f"{rt.get('sqlite')} Datenbanken intakt, Testdaten gelöscht)")
+        else:
+            z.append(f"Rücksicherungstest {wann}: FEHLGESCHLAGEN — " + "; ".join(rt.get("fehler") or ["?"]))
+        if time.time() - (rt.get("ende") or 0) > 8 * 86400:
+            z.append("Rücksicherungstest: letzter Lauf älter als 8 Tage")
+    except (OSError, ValueError):
+        z.append("Rücksicherungstest: noch keiner gelaufen")
+    text = "Wochenbericht privatius-aicore (" + time.strftime("%d.%m.", time.localtime(seit)) + "–" + \
+        time.strftime("%d.%m.%Y") + "):\n- " + "\n- ".join(z)
+    print(text)
+    if not broker(text[:3800], "warn" if alarme or pr else "info"):
+        mail_fallback(st, c, "privatius-aicore: Wochenbericht (Signal nicht erreichbar)", text)
+    for k in [k for k in st if k.endswith("_woche")]:
+        st[k] = 0
+    if not TEST:
+        speichern(st)
+
+
+def spool():
+    """Köder-Anforderungen -> NOTAUS + Alarm; Meldungen des web-gateway -> Signal (begrenzt)."""
+    c, st = cfg(), laden()
+    jetzt = time.time()
+    for dienst, d in KOEDER_DIRS.items():
+        try:
+            dateien = [e for e in os.scandir(d) if e.is_file(follow_symlinks=False)]
+        except OSError:
+            continue
+        if not dateien:
+            continue
+        wo = set()
+        for e in dateien[:50]:
+            try:
+                with open(e.path, "rb") as f:
+                    wo.add(re.sub(r"[^a-z-]", "", f.read(64).decode("ascii", "replace").lower().replace("koeder", ""))[:16])
+            except OSError:
+                pass
+        for e in dateien:
+            try:
+                os.unlink(e.path)
+            except OSError:
+                pass
+        ok = True
+        try:
+            fd = os.open(KILLSWITCH, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+            os.write(fd, f"koeder {dienst} {time.strftime('%F %T')}\n".encode())
+            os.close(fd)
+        except OSError:
+            ok = False
+        text = (f"KÖDER-ALARM: {dienst} hat Köder-Zugangsdaten gesehen ({', '.join(sorted(w for w in wo if w)) or '?'})"
+                f" — Hermes vermutlich kompromittiert. "
+                + ("NOTAUS ausgelöst (llmproxy gesperrt). Prüfen, dann /weiter." if ok else
+                   "NOTAUS konnte NICHT gesetzt werden — bitte sofort per SSH handeln."))
+        verlauf(st, "alarm", text)
+        if not broker(text, "alarm"):
+            mail_fallback(st, c, "privatius-aicore: KÖDER-ALARM", text)
+    try:
+        dateien = sorted(((e, q) for d, q in MELDE_QUELLEN.items() if os.path.isdir(d)
+                          for e in os.scandir(d) if e.is_file(follow_symlinks=False)),
+                         key=lambda x: x[0].stat().st_mtime)
+    except OSError:
+        dateien = []
+    zeiten = [t for t in st.get("web_meldungen", []) if jetzt - t < 3600]
+    weg = 0
+    for e, q in dateien[:200]:
+        try:
+            with open(e.path, "rb") as f:
+                d = json.loads(f.read(4096))
+            if e.path.startswith(tuple(q_ + "/" for q_ in MEHRZEILIG)):
+                n_ = next(v for k, v in MEHRZEILIG.items() if e.path.startswith(k + "/"))
+                text = "\n".join(z for z in (kurz(z, n_) for z in str(d.get("text", "")).splitlines()) if z)[:n_]
+            else:
+                text = kurz(d.get("text", ""), 600)
+            level = d.get("level", "warn")
+        except (OSError, ValueError, AttributeError):
+            text, level = "", "warn"
+        try:
+            os.unlink(e.path)
+        except OSError:
+            pass
+        if not text:
+            continue
+        level = level if level in LEVEL_RANG else "warn"
+        if len(zeiten) >= c["web_meldungen_pro_stunde"] and level != "alarm":
+            weg += 1
+            continue
+        # 1.2.0: amtliche Warnungen (web-gateway) ohne Präfix, sie tragen ihre Quelle selbst
+        eigen = q == "web-gateway" and re.match(r"(⚠️|🚨|✅) Warnung", text)
+        t = text if text.startswith(q) or eigen else f"{q}: {text}"
+        verlauf(st, level, t)
+        if not broker(t, level) and level == "alarm":
+            mail_fallback(st, c, f"privatius-aicore: Alarm {q}", t)
+        zeiten.append(jetzt)
+    for e, _ in dateien[200:]:
+        try:
+            os.unlink(e.path)
+            weg += 1
+        except OSError:
+            pass
+    if weg:
+        broker(f"privatius-health: {weg} weitere Meldungen (web-/ext-gateway, Backup) verworfen (Begrenzung)", "warn")
+    st["web_meldungen"] = zeiten
+    if not TEST:
+        speichern(st)
+
+
+def main():
+    global TEST
+    modus = sys.argv[1] if len(sys.argv) > 1 else ""
+    if modus == "test":
+        TEST, modus = True, "check"
+    if modus.startswith("test-"):
+        TEST, modus = True, modus[5:]
+    def _ablauf():
+        c, st = cfg(), laden()
+        for n, e, q in sorted(abläufe(c, st, neu=True), key=lambda x: x[1] or 0):
+            print(f"{time.strftime('%d.%m.%Y', time.localtime(e)) if e else '??.??.????'}  "
+                  f"{(e - time.time()) / 86400 if e else 0:6.0f} T  {n}  ({q})")
+        speichern(st)
+
+    def _images():
+        c, st = cfg(), laden()
+        mel = Melder(st, c)
+        images_pruefen(c, st, mel, immer=True)
+        for img, users, akt, fehler in (st.get("images") or {}).get("liste", []):
+            print(f"{'aktuell' if akt else ('NEUER DA' if akt is False else '?'):9} {img}  ({', '.join(users)})"
+                  + (f"  {fehler}" if fehler else ""))
+        speichern(st)
+
+    def _abgleich():
+        print("\n".join(abgleich_zeilen(cfg())))
+        r = abgleich(cfg())
+        for x in r.get("abweichend", []):
+            print("abweichend:", x)
+        for x in r.get("fehlt", []):
+            print("fehlt:     ", x)
+
+    def _fehler():
+        st = {}
+        print("\n".join(fehler_zusammenfassung(st)))
+
+    f = {"check": check, "bericht": bericht, "woche": woche, "spool": spool, "neustart": neustart,
+         "ablauf": _ablauf, "images": _images, "abgleich": _abgleich, "fehler": _fehler}.get(modus)
+    if not f:
+        print(__doc__)
+        return 2
+    os.umask(0o077)
+    f()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

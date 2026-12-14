@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius-health: geplanter Neustart nach Updates (nur wenn in health.json aktiviert)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-health neustart
+TimeoutStartSec=300

@@ -1,0 +1,6 @@
+[Unit]
+Description=privatius: Notaus-/Ruhe-Dateien root-eigen machen (Agent kann sie dann nicht loeschen)
+[Service]
+Type=oneshot
+TimeoutStartSec=30
+ExecStart=/usr/local/sbin/privatius-seal

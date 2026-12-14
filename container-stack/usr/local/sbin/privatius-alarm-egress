@@ -1,0 +1,118 @@
+#!/usr/bin/python3 -I
+"""privatius-alarm-egress (2026-12-07) - Egress fuer groupalarm-gateway (galarm), Asterisk/telefon (telefon)
+und sprachbruecke (voicebr).
+
+  galarm  (pasta):     DNS + app.groupalarm.com:443 (kein Loopback)
+  telefon (Host-Netz): DNS + SIP (5060) zu sip.sipload.com, RTP nur von den eigenen Ports 20000-20099,
+                       Loopback nur zu den AudioSockets 9092 (sprachbruecke) und 9093 (telefon)
+  voicebr (Host-Netz): nur Loopback zu Hermes-API 8642 und llmproxy 8090, sonst nichts
+Alles andere dieser uids: reject + Log (begrenzt). Andere uids sind nicht betroffen.
+
+  privatius-alarm-egress load      Tabellen anlegen (Resolver aus /etc/resolv.conf) + refresh
+  privatius-alarm-egress refresh   Hostnamen aufloesen, IPs in die Sets (Timeout 2 h, alte bleiben)
+  privatius-alarm-egress status
+"""
+import pwd, socket, subprocess, sys
+
+TTL = "2h"
+TABELLEN = {
+    "galarm": {"table": "privatius_galarm", "hosts": ["app.groupalarm.com"], "lo": "", "dns": True, "regeln": [
+        "ip daddr @h4 tcp dport 443 accept", "ip6 daddr @h6 tcp dport 443 accept"]},
+    "telefon": {"table": "privatius_telefon", "hosts": ["sip.sipload.com"], "lo": "9092, 9093", "dns": True, "regeln": [
+        "ip daddr @h4 meta l4proto { tcp, udp } th dport 5060 accept",
+        "ip6 daddr @h6 meta l4proto { tcp, udp } th dport 5060 accept",
+        "udp sport 20000-20099 accept"]},
+    "voicebr": {"table": "privatius_voicebr", "hosts": [], "lo": "8090, 8642", "dns": False, "regeln": []},
+}
+
+
+def nft(script):
+    r = subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True)
+    if r.returncode != 0:
+        sys.exit(f"nft-Fehler: {r.stderr.strip()}")
+
+
+def resolvers():
+    out = []
+    try:
+        for line in open("/etc/resolv.conf"):
+            p = line.split()
+            if len(p) >= 2 and p[0] == "nameserver":
+                out.append(p[1])
+    except OSError:
+        pass
+    return out
+
+
+def load():
+    dns4 = [a for a in resolvers() if ":" not in a] or ["127.0.0.1"]
+    dns6 = [a for a in resolvers() if ":" in a]
+    for user, t in TABELLEN.items():
+        uid = pwd.getpwnam(user).pw_uid
+        d6 = f"\n\t\tip6 daddr {{ {', '.join(dns6)} }} meta l4proto {{ tcp, udp }} th dport 53 accept" if dns6 else ""
+        dns = (f"ip daddr {{ {', '.join(dns4)} }} meta l4proto {{ tcp, udp }} th dport 53 accept{d6}"
+               if t["dns"] else "# kein DNS")
+        lo = f'oif "lo" tcp dport {{ {t["lo"]} }} accept' if t["lo"] else "# kein Loopback"
+        regeln = "\n\t\t".join(t["regeln"]) or "# sonst nichts"
+        nft(f"""add table inet {t['table']}
+delete table inet {t['table']}
+table inet {t['table']} {{
+	set h4 {{ type ipv4_addr; flags timeout; }}
+	set h6 {{ type ipv6_addr; flags timeout; }}
+	chain output {{
+		type filter hook output priority filter; policy accept;
+		meta skuid != {uid} accept
+		ct state established,related accept
+		{lo}
+		{dns}
+		{regeln}
+		ip daddr 224.0.0.0/4 drop
+		ip6 daddr ff00::/8 drop
+		limit rate 6/minute burst 10 packets log prefix "privatius-{user}-drop: " level info
+		counter reject
+	}}
+}}
+""")
+    refresh()
+
+
+def refresh():
+    fehler = 0
+    for user, t in TABELLEN.items():
+        v4, v6 = set(), set()
+        if not t["hosts"]:
+            continue
+        for h in t["hosts"]:
+            try:
+                for fam, *_, sa in socket.getaddrinfo(h, 443, proto=socket.IPPROTO_TCP):
+                    (v4 if fam == socket.AF_INET else v6).add(sa[0])
+            except OSError as e:
+                print(f"{h}: {e}", file=sys.stderr)
+                fehler += 1
+        s = ""
+        if v4:
+            s += f"add element inet {t['table']} h4 {{ {', '.join(f'{a} timeout {TTL}' for a in sorted(v4))} }}\n"
+        if v6:
+            s += f"add element inet {t['table']} h6 {{ {', '.join(f'{a} timeout {TTL}' for a in sorted(v6))} }}\n"
+        if s:
+            nft(s)
+        print(f"{user}: {len(v4)} IPv4, {len(v6)} IPv6")
+    return fehler
+
+
+def status():
+    for t in TABELLEN.values():
+        subprocess.run(["nft", "list", "table", "inet", t["table"]])
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "load":
+        load()
+    elif cmd == "refresh":
+        sys.exit(1 if refresh() else 0)
+    elif cmd == "status":
+        status()
+    else:
+        print(__doc__)
+        sys.exit(2)

@@ -1,0 +1,84 @@
+#!/bin/bash
+# privatius git-schutz 1.0.0 (2026-12-14) — /usr/local/bin/git (vor /usr/bin im PATH)
+#
+# /home/besitzer/hermes ist für Hermes beschreibbar, besitzer hat sudo. Ohne Schutz könnte Hermes über ein Repo dort Code
+# als besitzer ausführen (Hooks, core.fsmonitor, core.pager, filter-/diff-Treiber, include.path, …).
+# Innerhalb des Ordners:
+#   - jede Repo-Konfiguration (.git/config, config.worktree, Submodule) muss auf der Positivliste stehen, sonst Abbruch
+#   - .git-Verweise (Datei/Symlink/commondir) dürfen nicht aus dem Ordner herauszeigen
+#   - Hooks und fsmonitor sind per -c abgeschaltet (Kommandozeile schlägt Repo-Konfiguration)
+# Außerhalb: unverändert /usr/bin/git.  "sudo git" (secure_path ohne /usr/local/bin) umgeht den Schutz — nicht im Ordner.
+REAL=/usr/bin/git
+BASE=/home/besitzer/hermes
+
+innen() { local r; r=$(realpath -m -- "$1" 2>/dev/null) || return 1; [[ $r == "$BASE" || $r == "$BASE"/* ]]; }
+nein() { echo "git-schutz: $*" >&2; echo "git-schutz: verweigert (Ordner $BASE ist für Hermes beschreibbar). Prüfen mit: $REAL config -f <datei> --list" >&2; exit 1; }
+
+ziel=$PWD
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case ${args[i]} in
+    -C) [[ ${args[i]+x} ]] && { ziel=$(cd "$ziel" 2>/dev/null && cd -- "${args[i + 1]}" 2>/dev/null && pwd) || ziel=${args[i + 1]}; }; i=$((i + 1)) ;;
+    -c|--exec-path|--namespace|--git-dir|--work-tree) i=$((i + 1)) ;;
+    -*) ;;
+    *) break ;;   # erstes Nicht-Option-Argument = Unterbefehl
+  esac
+done
+
+schutz=0
+for d in "$ziel" "${GIT_DIR:-}" "${GIT_WORK_TREE:-}" "${GIT_COMMON_DIR:-}"; do
+  [[ -n $d ]] && innen "$d" && schutz=1
+done
+for a in "$@"; do
+  case $a in --git-dir=*|--work-tree=*) innen "${a#*=}" && schutz=1 ;; esac
+done
+[[ $schutz == 1 ]] || exec "$REAL" "$@"
+
+export GIT_CEILING_DIRECTORIES=/home/besitzer   # Repo-Suche nicht über den Ordner hinaus
+
+# Git-Verzeichnis finden (wie git: von unten nach oben, aber nur innerhalb von BASE)
+gd=${GIT_DIR:-}
+if [[ -z $gd ]]; then
+  p=$(realpath -m -- "$ziel")
+  while innen "$p"; do
+    if [[ -L $p/.git ]]; then nein "$p/.git ist ein Symlink"; fi
+    if [[ -d $p/.git ]]; then gd=$p/.git; break; fi
+    if [[ -f $p/.git ]]; then
+      g=$(sed -n '1s/^gitdir: //p' "$p/.git"); [[ $g == /* ]] || g=$p/$g
+      gd=$g; break
+    fi
+    if [[ -f $p/HEAD && -d $p/objects && -f $p/config ]]; then gd=$p; break; fi   # bare Repo
+    [[ $p == "$BASE" ]] && break
+    p=$(dirname -- "$p")
+  done
+fi
+
+if [[ -n $gd ]]; then
+  innen "$gd" || nein "Git-Verzeichnis $gd liegt außerhalb von $BASE"
+  gd=$(realpath -m -- "$gd")
+  while IFS= read -r -d '' f; do
+    c=$(<"$f"); [[ $c == /* ]] || c=$(dirname -- "$f")/$c
+    innen "$c" || nein "$f zeigt aus dem Ordner heraus ($c)"
+  done < <(find "$gd" -maxdepth 3 -name commondir -type f -print0 2>/dev/null)
+  ok='^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|autocrlf|eol|symlinks|quotepath|compression|bigfilethreshold|sharedrepository)'
+  ok+='|remote\.[^.]+\.(url|pushurl|fetch|push|tagopt|prune|mirror)'
+  ok+='|branch\.[^.]+\.(remote|merge|rebase|pushremote|description)'
+  ok+='|user\.(name|email)|init\.defaultbranch|extensions\.objectformat'
+  ok+='|submodule\.[^.]+\.(url|active|branch|update)|pull\.(rebase|ff)|push\.(default|autosetupremote)|fetch\.prune|gc\.auto)$'
+  while IFS= read -r -d '' f; do
+    [[ -L $f ]] && nein "$f ist ein Symlink"
+    [[ $(basename -- "$f") == config.worktree ]] && nein "$f (config.worktree) wird nicht unterstützt"
+    while IFS= read -r -d '' e; do
+      k=${e%%$'\n'*}; v=${e#*$'\n'}; [[ $e == *$'\n'* ]] || v=
+      k=${k,,}
+      [[ $k =~ $ok ]] || nein "Eintrag '$k' in $f ist nicht erlaubt"
+      case $k in
+        submodule.*.update) [[ $v =~ ^(checkout|rebase|merge|none)$ ]] || nein "$k=$v in $f" ;;
+        remote.*.url|remote.*.pushurl|submodule.*.url) [[ $v == *::* || $v == -* ]] && nein "$k=$v in $f (Transport-Helfer)" ;;
+      esac
+    done < <("$REAL" config --no-includes -f "$f" --list -z 2>/dev/null)
+  done < <(find "$gd" \( -path "$gd/objects" -o -path "$gd/refs" -o -path "$gd/logs" -o -path "$gd/lfs" \) -prune \
+             -o \( -name config -o -name config.worktree \) \( -type f -o -type l \) -print0 2>/dev/null)
+fi
+
+exec "$REAL" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.untrackedCache=false "$@"

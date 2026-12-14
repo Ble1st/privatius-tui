@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius-health: Ueberwachung mit Meldung per Signal
+After=network-online.target user@993.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-health check
+TimeoutStartSec=240
+Nice=5

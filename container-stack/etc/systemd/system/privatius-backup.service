@@ -1,0 +1,28 @@
+[Unit]
+Description=privatius: Backup (restic -> TrueNAS rest-server ueber NetBird)
+After=network-online.target netbird.service privatius-backup-egress.service
+Wants=network-online.target
+ConditionPathExists=/etc/privatius/backup/repo-url
+
+[Service]
+Type=oneshot
+User=pbackup
+Group=pbackup
+ExecStartPre=+/usr/local/sbin/privatius-backup prepare
+ExecStart=/usr/local/sbin/privatius-backup run
+ExecStopPost=+/usr/local/sbin/privatius-backup finish
+# nur lesen (alle Dateien), schreiben nur Cache und Status
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/cache/privatius-backup /var/lib/privatius-backup
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h

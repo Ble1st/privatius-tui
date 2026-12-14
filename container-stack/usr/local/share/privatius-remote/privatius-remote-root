@@ -1,0 +1,123 @@
+#!/bin/bash
+# privatius-remote-root 2.0.1 (2026-12-14; 2.0.1: Lese-Befehle enden immer mit 0) — root-Hilfsprogramm des ext-gateway-Zugangs.
+# Nur über sudo mit FESTEN Argumenten aufrufbar (/etc/sudoers.d/privatius-remote):
+#   container | smart | update-status                  immer (nur lesen)
+#   update-start sicherheit|alle | reboot              nur wenn UPDATES="1" in /etc/privatius-remote.conf
+# update-run läuft nur als eigene systemd-Unit (von update-start gestartet), nie direkt über sudo.
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+CONF=/etc/privatius-remote.conf
+STATE=/var/lib/privatius-remote
+LOG=/var/log/privatius-remote-update.log
+UNIT=privatius-remote-update
+UPDATES=0
+[ -r "$CONF" ] && grep -q '^UPDATES="1"' "$CONF" && UPDATES=1
+log() { logger -t privatius-remote -p auth.notice -- "root: $*" 2>/dev/null || true; }
+nein() { echo "FEHLER: $*"; exit 2; }
+SELF=$(readlink -f "$0")
+
+neustart_noetig() {
+  if [ -e /run/reboot-required ] || [ -e /var/run/reboot-required ]; then return 0; fi
+  if command -v needs-restarting >/dev/null; then ! timeout 60 needs-restarting -r >/dev/null 2>&1; return; fi
+  return 1
+}
+pakete() {
+  if command -v dpkg-query >/dev/null && command -v apt-get >/dev/null; then
+    dpkg-query -W -f '${Package}:${Architecture} ${Version}\n' 2>/dev/null
+  else
+    rpm -qa --qf '%{NAME}.%{ARCH} %{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' 2>/dev/null
+  fi | sort
+}
+
+case "${1:-}" in
+  container)
+    F=$'ct\t%s\t{{.Name}}\t{{.State.Status}}\t{{.RestartCount}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}\t{{.State.StartedAt}}\t{{.Config.Image}}'
+    gefunden=0
+    for rt in docker podman; do
+      command -v "$rt" >/dev/null || continue
+      if [ "$rt" = docker ]; then
+        timeout 5 docker --version 2>/dev/null | grep -qi podman && continue      # podman-docker: nicht doppelt
+        timeout 10 docker info >/dev/null 2>&1 || { printf 'ct_fehler\tdocker\tDaemon nicht erreichbar\n'; continue; }
+      fi
+      mapfile -t ids < <(timeout 30 "$rt" ps -aq 2>/dev/null | head -100)
+      gefunden=1
+      printf 'ct_rt\t%s\t%s\n' "$rt" "${#ids[@]}"
+      [ ${#ids[@]} -gt 0 ] || continue
+      # shellcheck disable=SC2059
+      timeout 60 "$rt" inspect --format "$(printf "$F" "$rt")" "${ids[@]}" 2>/dev/null | cut -c1-400
+    done
+    [ $gefunden = 1 ] || echo $'ct_keine\t1'
+    exit 0
+    ;;
+  smart)
+    command -v smartctl >/dev/null || { echo $'smart_fehlt\t1'; exit 0; }
+    timeout 30 smartctl --scan-open 2>/dev/null | head -32 | while read -r dev _ typ _; do
+      [[ $dev =~ ^/dev/[A-Za-z0-9/_-]{1,60}$ && $typ =~ ^[A-Za-z0-9,+_-]{1,40}$ ]] || continue
+      printf 'smart\t%s\t' "$dev"
+      timeout 40 smartctl --json=c -i -H -A -d "$typ" "$dev" 2>/dev/null | tr -d '\n\t' | cut -c1-60000
+      echo
+    done
+    exit 0
+    ;;
+  update-status)
+    if systemctl is-active --quiet "$UNIT"; then echo $'upd\tlaeuft'; else echo $'upd\tbereit'; fi
+    if [ "$UPDATES" = 1 ]; then echo $'upd_erlaubt\t1'; fi
+    if [ -r "$STATE/update.env" ]; then sed -n 's/^\([a-z_]\{1,30\}\)=\([A-Za-z0-9_.:-]\{0,40\}\)$/upd_\1\t\2/p' "$STATE/update.env"; fi
+    if [ -r "$LOG" ]; then tail -n 15 "$LOG" | cut -c1-200 | sed 's/^/log\t/'; fi
+    exit 0
+    ;;
+  update-start)
+    [ "$UPDATES" = 1 ] || nein "Updates sind auf diesem Server nicht freigegeben (Installer mit --updates)"
+    art=${2:-}
+    [[ $art == sicherheit || $art == alle ]] || nein "update-start sicherheit|alle"
+    systemctl is-active --quiet "$UNIT" && nein "es läuft schon ein Update"
+    systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
+    log "update-start $art"
+    systemd-run --quiet --unit="$UNIT" --description="privatius-remote: Updates ($art)" \
+      -p RuntimeMaxSec=3600 "$SELF" update-run "$art" && echo "gestartet ($art)"
+    ;;
+  update-run)
+    [ -n "${INVOCATION_ID:-}" ] || nein "update-run nur über update-start"
+    art=${2:-}
+    [[ $art == sicherheit || $art == alle ]] || nein "update-run sicherheit|alle"
+    mkdir -p "$STATE"; chmod 755 "$STATE"
+    start=$(date +%s)
+    printf 'art=%s\nstart=%s\nlaeuft=1\n' "$art" "$start" > "$STATE/update.env"
+    pakete > "$STATE/vorher.txt"
+    (
+      echo "== $(date -Is) Updates ($art)"
+      if command -v apt-get >/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -q || exit 4
+        if [ "$art" = sicherheit ]; then
+          command -v unattended-upgrade >/dev/null || { echo "unattended-upgrades ist nicht installiert — nur 'alle' möglich"; exit 3; }
+          unattended-upgrade -v
+        else
+          apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --with-new-pkgs upgrade
+        fi
+      elif command -v dnf >/dev/null; then
+        if [ "$art" = sicherheit ]; then dnf -y upgrade --security; else dnf -y upgrade; fi
+      else
+        echo "weder apt noch dnf gefunden"; exit 3
+      fi
+    ) > "$LOG" 2>&1
+    rc=$?
+    pakete > "$STATE/nachher.txt"
+    n=$(comm -13 "$STATE/vorher.txt" "$STATE/nachher.txt" | wc -l)
+    nr=0; neustart_noetig && nr=1
+    printf 'art=%s\nstart=%s\nende=%s\nrc=%s\npakete=%s\nneustart_noetig=%s\nlaeuft=0\n' \
+      "$art" "$start" "$(date +%s)" "$rc" "$n" "$nr" > "$STATE/update.env"
+    echo "== $(date -Is) fertig: rc=$rc, $n Pakete geändert, Neustart nötig: $nr" >> "$LOG"
+    log "update-run $art rc=$rc pakete=$n neustart_noetig=$nr"
+    exit "$rc"
+    ;;
+  reboot)
+    [ "$UPDATES" = 1 ] || nein "Neustart ist auf diesem Server nicht freigegeben (Installer mit --updates)"
+    systemctl is-active --quiet "$UNIT" && nein "es läuft gerade ein Update — erst danach neu starten"
+    log "reboot"
+    systemd-run --quiet --on-active=15 --unit=privatius-remote-reboot --description="privatius-remote: Neustart" \
+      "$(command -v systemctl)" reboot && echo "Neustart in 15 s"
+    ;;
+  *) nein "unbekannter Befehl" ;;
+esac

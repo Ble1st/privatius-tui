@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Müll-Erinnerung am Vorabend (täglich 18:00)
+
+[Timer]
+OnCalendar=*-*-* 18:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

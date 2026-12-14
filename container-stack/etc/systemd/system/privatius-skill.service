@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Skill-Vorschläge prüfen, Besitzer per Signal fragen, freigegebene Skills übernehmen
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30
+ExecStart=/usr/local/sbin/privatius-skill
+PrivateTmp=yes

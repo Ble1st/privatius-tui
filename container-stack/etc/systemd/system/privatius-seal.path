@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Notaus-/Ruhe-Ordner beobachten
+[Path]
+PathChanged=/srv/hermes-stack/run/killswitch
+PathChanged=/srv/hermes-stack/run/guard
+Unit=privatius-seal.service
+[Install]
+WantedBy=multi-user.target

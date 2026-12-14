@@ -1,0 +1,305 @@
+#!/bin/bash
+# privatius-backup 2.0 (2026-12-04, Container-Stack): restic -> rest-server auf dem TrueNAS (NetBird, :30248)
+#   prepare  (root)    SQLite-Kopien je Datenbank als deren Eigentümer (setpriv), nie als root geöffnet
+#   run      (pbackup) restic backup; sonntags Stichprobe "restic check"; Ergebnis nach $STATE/run.json
+#   finish   (root)    Kopien löschen, Status/Marker schreiben, bei Fehler Alarm per Signal
+#   restoretest        (pbackup) sonntags: neuesten Snapshot komplett zurücksichern (--verify), Pflichtdateien und
+#                      SQLite-Kopien prüfen, Ergebnis nach $STATE/restoretest.json
+#   restoretest-finish (root)    Testverzeichnis IMMER löschen, Ergebnis veröffentlichen und melden
+#   init | snapshots | status   von Hand (als root)
+# Zugang: /etc/privatius/backup/repo-url (rest:https://USER:PASS@<TRUENAS_NETBIRD_IP>:30248/<pfad>/, trägt der
+# Besitzer selbst ein), repo-pass (restic-Passwort), truenas-rest.pem (gepinntes Server-Zertifikat).
+set -euo pipefail
+export LC_ALL=C.UTF-8
+umask 077
+
+B=/etc/privatius/backup
+STATE=/var/lib/privatius-backup
+DUMP=$STATE/dump
+PUB=/var/lib/privatius-backup-pub
+MARKER=$PUB/last-ok
+CACHE=/var/cache/privatius-backup
+HOST=privatius-aicore
+USR=pbackup
+MELDUNG=/var/lib/privatius-backup-meldung   # privatius-spool.path -> privatius-health -> Signal/Mail
+
+INCLUDE=(
+  /etc /root /usr/local /opt/privatius /srv/hermes-stack
+  /home/hermes/.config /home/hermes/src
+  /home/besitzer/hermes   # 2026-12-14: gemeinsamer Arbeitsordner besitzer/Hermes
+  /var/lib/extgw-state /var/lib/extgw-cred /var/lib/webgw-state /var/lib/webgw-koeder
+  /var/lib/privatius-health /var/lib/netbird /var/lib/systemd/linger /var/spool/cron
+  "$DUMP"
+)
+EXCLUDE=(
+  '/root/.cache' '**/__pycache__' '**/node_modules'
+  '/home/besitzer/hermes/**/target' '/home/besitzer/hermes/**/.venv'
+  '/srv/hermes-stack/run'
+  '/srv/hermes-stack/data/hermes/cache' '/srv/hermes-stack/data/hermes/audio_cache'
+  '/srv/hermes-stack/data/hermes/image_cache' '/srv/hermes-stack/data/hermes/document_cache'
+)
+SQL_ROOTS=(/srv/hermes-stack /var/lib/extgw-state /var/lib/webgw-state)
+SQL_MAX_BYTES=$((512 * 1024 * 1024))
+# 2026-12-14: Testziel in /tmp (Dienst hat PrivateTmp=yes -> eigenes /tmp, systemd räumt es beim Ende zusätzlich ab)
+RT_DIR=/tmp/privatius-restoretest
+# Muss in jedem Snapshot stecken (Rücksicherungstest); dazu jedes Quadlet, das gerade aktiv ist
+RT_PFLICHT=(
+  /etc/privatius/health.json /etc/privatius/backup/repo-pass /etc/ssh/sshd_config
+  /srv/hermes-stack/data/hermes/config.yaml /srv/hermes-stack/data/hermes/SOUL.md /srv/hermes-stack/llmproxy.json
+  /srv/hermes-stack/.env /srv/hermes-stack/data/radicale /srv/hermes-stack/radicale-secrets/users
+  /home/hermes/.config/containers/systemd/hermes-gateway.pod /opt/privatius/ext-gateway/ext-gateway.json
+  /var/lib/extgw-cred/truenas-ro /usr/local/sbin/privatius-health /usr/local/sbin/privatius-backup
+)
+
+die() { echo "FEHLER: $*" >&2; exit 1; }
+
+notify() {  # $1 level, $2 text -> Spool; privatius-health leitet an Signal weiter, Alarme bei Ausfall per Mail
+  install -d -m 700 "$MELDUNG"
+  python3 -I - "$MELDUNG" "$1" "$2" <<'PY2' || true
+import json, os, sys, time
+name = os.path.join(sys.argv[1], f"m.{int(time.time() * 1000)}.{os.urandom(3).hex()}")
+fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"text": "Backup: " + sys.argv[3], "level": sys.argv[2]}, ensure_ascii=False))
+PY2
+}
+
+restic_env() {
+  export RESTIC_REPOSITORY_FILE=$B/repo-url RESTIC_PASSWORD_FILE=$B/repo-pass RESTIC_CACERT=$B/truenas-rest.pem
+  export RESTIC_CACHE_DIR=$CACHE HOME=$CACHE
+}
+
+as_pbackup() {  # von Hand: restic als pbackup (Netz nur für pbackup freigegeben)
+  ( cd / && restic_env && setpriv --reuid=$USR --regid=$USR --init-groups --no-new-privs \
+      --inh-caps=+dac_read_search --ambient-caps=+dac_read_search -- restic "$@" )
+}
+
+prepare() {
+  rm -rf "$DUMP"; install -d -m 750 -o root -g $USR "$DUMP"
+  local n=0 f own rel out
+  while IFS= read -r -d '' f; do
+    [[ $(stat -c %s "$f") -le $SQL_MAX_BYTES ]] || continue
+    head -c 16 "$f" 2>/dev/null | grep -q '^SQLite format 3' || continue
+    own=$(stat -c %u:%g "$f"); rel=${f#/}; out=$DUMP/${rel//\//__}
+    if setpriv --reuid="${own%:*}" --regid="${own#*:}" --clear-groups --no-new-privs -- \
+        python3 -I -c 'import sqlite3, sys, urllib.parse
+s = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True, timeout=20)
+m = sqlite3.connect(":memory:"); s.backup(m); sys.stdout.buffer.write(m.serialize())' "$f" > "$out.tmp" 2>/dev/null; then
+      mv "$out.tmp" "$out"; n=$((n + 1))
+    else
+      rm -f "$out.tmp"; echo "SQLite-Kopie fehlgeschlagen: $f" >&2
+    fi
+  done < <(find "${SQL_ROOTS[@]}" -xdev -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) \
+             -not -path '*/.local/share/containers/*' -print0 2>/dev/null)
+  chgrp -R $USR "$DUMP"; chmod -R g+rX "$DUMP"
+  rm -f "$STATE/run.json"
+  echo "prepare: $n SQLite-Kopien"
+}
+
+run() {
+  restic_env
+  local paths=() ex=() p t0 out rc=0
+  for p in "${INCLUDE[@]}"; do [[ -e $p ]] && paths+=("$p"); done
+  for p in "${EXCLUDE[@]}"; do ex+=(--exclude "$p"); done
+  t0=$(date +%s)
+  out=$(restic backup --host "$HOST" --tag auto --one-file-system --exclude-caches --json --quiet \
+          "${ex[@]}" "${paths[@]}" 2>"$STATE/run.err") || rc=$?
+  local summary chk=null
+  summary=$(printf '%s\n' "$out" | grep '"message_type":"summary"' | tail -1 || true)
+  if [[ $rc -le 3 && -n $summary && $(date +%u) == 7 ]]; then   # rc 3 = einzelne Dateien nicht lesbar
+    if restic check --read-data-subset="$(( $(date +%V) % 12 + 1 ))/12" >>"$STATE/run.err" 2>&1; then chk=true; else chk=false; fi
+  fi
+  python3 -I - "$STATE/run.json" "$rc" "$t0" "$chk" "$summary" <<'PY'
+import json, sys, time
+p, rc, t0, chk, summ = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+try: s = json.loads(summ)
+except ValueError: s = {}
+d = {"ok": rc in (0, 3) and bool(s), "rc": rc, "start": t0, "ende": int(time.time()),
+     "snapshot": s.get("snapshot_id", "")[:8], "neu_mb": round(s.get("data_added", 0) / 1e6, 1),
+     "dateien": s.get("total_files_processed"), "teilweise": rc == 3,
+     "check": None if chk == "null" else chk == "true"}
+json.dump(d, open(p, "w"))
+PY
+  [[ $rc -eq 0 || $rc -eq 3 ]]
+}
+
+finish() {
+  rm -rf "$DUMP"
+  install -d -m 755 "$PUB"
+  local r; r=$(cat "$STATE/run.json" 2>/dev/null || echo '{}')
+  python3 -I - "$r" "$STATE/run.err" "$PUB/status.json" "$MARKER" <<'PY' | { read -r lvl txt || true; [[ -n ${lvl:-} ]] && notify "$lvl" "$txt"; true; }
+import json, os, re, sys, time
+d = json.loads(sys.argv[1] or "{}")
+err = ""
+try: err = open(sys.argv[2], errors="replace").read()[-400:]
+except OSError: pass
+err = re.sub(r"rest:https?://[^@\s]*@", "rest:https://***@", err).replace("\n", " ").strip()
+if d.get("ok"):
+    st = {"last_ok_ts": d["ende"], "snapshot": d.get("snapshot"), "neu_mb": d.get("neu_mb"), "check": d.get("check")}
+    tmp = sys.argv[3] + ".tmp"; json.dump(st, open(tmp, "w")); os.chmod(tmp, 0o644); os.replace(tmp, sys.argv[3])
+    open(sys.argv[4], "a").close(); os.utime(sys.argv[4])
+    if d.get("check") is False:
+        print("alarm Stichprobe 'restic check' FEHLGESCHLAGEN — Repository prüfen. " + err[:200])
+    elif d.get("teilweise"):
+        print("warn Lauf ok, aber einzelne Dateien waren nicht lesbar (Snapshot " + str(d.get("snapshot")) + ").")
+else:
+    print("alarm Lauf FEHLGESCHLAGEN (rc " + str(d.get("rc", "?")) + "): " + (err[:300] or "keine Ausgabe"))
+PY
+}
+
+restoretest() {
+  restic_env
+  chmod -R u+rwX "$RT_DIR" 2>/dev/null || true; rm -rf "$RT_DIR"; mkdir -p "$RT_DIR"
+  local t0 rc=0 log=$STATE/restoretest.log
+  t0=$(date +%s)
+  : > "$log"
+  # Pflichtliste + aktive Quadlets (Liste vom Live-System, Prüfung im zurückgesicherten Baum)
+  { printf '%s\n' "${RT_PFLICHT[@]}"
+    ls /home/hermes/.config/containers/systemd/*.container /etc/containers/systemd/users/*/*.container 2>/dev/null
+  } > "$STATE/rt-pflicht.txt"
+  restic snapshots latest --json > "$STATE/rt-snap.json" 2>>"$log" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    restic restore latest --target "$RT_DIR" --verify >>"$log" 2>&1 || rc=$?
+  fi
+  python3 -I - "$RT_DIR" "$STATE/rt-pflicht.txt" "$STATE/rt-snap.json" "$rc" "$t0" "$STATE/restoretest.json" <<'PY'
+import datetime, glob, json, os, sqlite3, sys, time
+root, pfl, snapf, rc, t0, out = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
+d = {"ok": False, "start": t0, "rc": rc, "fehler": []}
+try:
+    s = json.load(open(snapf))[0]
+    d["snapshot"] = s.get("short_id") or s.get("id", "")[:8]
+    ts = datetime.datetime.fromisoformat(s["time"]).timestamp()
+    d["snapshot_alter_h"] = round((time.time() - ts) / 3600, 1)
+    if d["snapshot_alter_h"] > 30:
+        d["fehler"].append(f"Snapshot {d['snapshot_alter_h']} h alt")
+except Exception as e:
+    d["fehler"].append("Snapshot nicht lesbar: " + type(e).__name__)
+if rc:
+    d["fehler"].append(f"restic restore/verify rc {rc}")
+n = size = 0
+for dp, dn, fn in os.walk(root):
+    for f in fn:
+        n += 1
+        try: size += os.lstat(os.path.join(dp, f)).st_size
+        except OSError: pass
+d["dateien"], d["mb"] = n, round(size / 1e6, 1)
+def _neuer(p):  # 2026-12-14: erst nach dem Snapshot angelegt -> kann noch nicht drin sein
+    try:
+        return os.lstat(p).st_ctime > ts
+    except (OSError, NameError):
+        return False
+fehlt = [p for p in (l.strip() for l in open(pfl)) if p and not os.path.lexists(root + p) and not _neuer(p)]
+d["pflicht_fehlt"] = fehlt[:20]
+if fehlt:
+    d["fehler"].append(f"{len(fehlt)} Pflichtdatei(en) fehlen")
+dbs = glob.glob(root + "/var/lib/privatius-backup/dump/*")
+bad = []
+for f in dbs:
+    try:
+        c = sqlite3.connect("file:" + f + "?mode=ro&immutable=1", uri=True)
+        if c.execute("pragma integrity_check").fetchone()[0] != "ok":
+            bad.append(os.path.basename(f))
+        c.close()
+    except Exception:
+        bad.append(os.path.basename(f))
+d["sqlite"], d["sqlite_kaputt"] = len(dbs), bad[:10]
+if not dbs:
+    d["fehler"].append("keine SQLite-Kopien im Snapshot")
+if bad:
+    d["fehler"].append(f"{len(bad)} SQLite-Kopie(n) beschädigt")
+# 2026-12-14: Vergleich mit dem aktuellen Server. Dateien, die seit dem Snapshot unverändert sind (mtime <= Snapshot-
+# Zeit), müssen inhaltlich gleich sein — sonst ist die Sicherung falsch. Später geänderte/gelöschte nur zählen.
+import hashlib, stat as st_
+def h(p):
+    x = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            x.update(b)
+    return x.hexdigest()
+v = {"gleich": 0, "geaendert": 0, "geloescht": 0, "abweichend": 0, "nicht_lesbar": 0}
+abw = []
+snap_ts = ts if "ts" in dir() else time.time()
+for dp, dn, fn in os.walk(root):
+    for f in fn:
+        rp = os.path.join(dp, f)
+        lp = rp[len(root):]
+        try:
+            if not st_.S_ISREG(os.lstat(rp).st_mode):
+                continue
+            ls = os.lstat(lp)
+        except FileNotFoundError:
+            v["geloescht"] += 1
+            continue
+        except OSError:
+            v["nicht_lesbar"] += 1
+            continue
+        if not st_.S_ISREG(ls.st_mode):
+            continue
+        if ls.st_mtime > snap_ts or ls.st_ctime > snap_ts:
+            v["geaendert"] += 1
+            continue
+        try:
+            if os.lstat(rp).st_size == ls.st_size and h(rp) == h(lp):
+                v["gleich"] += 1
+            else:
+                v["abweichend"] += 1
+                abw.append(lp)
+        except OSError:
+            v["nicht_lesbar"] += 1
+d["vergleich"] = v
+d["abweichend"] = abw[:10]
+if abw:
+    d["fehler"].append(f"{len(abw)} Datei(en) weichen vom Server ab, obwohl seit dem Snapshot unverändert")
+d["ok"] = not d["fehler"]
+d["ende"] = int(time.time())
+json.dump(d, open(out, "w"))
+PY
+  chmod -R u+rwX "$RT_DIR" 2>/dev/null || true    # restic stellt Originalrechte her (z. B. /root 0550)
+  rm -rf "$RT_DIR" 2>/dev/null || true             # Rest löscht restoretest-finish als root
+  python3 -I -c 'import json,os,sys;p=sys.argv[1];d=json.load(open(p));d["geloescht"]=not os.path.exists(sys.argv[2]);json.dump(d,open(p,"w"))' \
+    "$STATE/restoretest.json" "$RT_DIR" 2>/dev/null || true
+  [[ -f $STATE/restoretest.json ]] && python3 -I -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1]))["ok"] else 1)' "$STATE/restoretest.json"
+}
+
+restoretest_finish() {
+  rm -rf "$RT_DIR"                               # Testdaten immer weg, auch nach Abbruch
+  install -d -m 755 "$PUB"
+  local r; r=$(cat "$STATE/restoretest.json" 2>/dev/null || echo '{}')
+  if [[ $r != '{}' ]]; then
+    install -m 644 "$STATE/restoretest.json" "$PUB/restoretest.json.tmp" && mv "$PUB/restoretest.json.tmp" "$PUB/restoretest.json" || true
+  fi
+  python3 -I - "$r" "$STATE/restoretest.log" "$RT_DIR" <<'PY' | { read -r lvl txt || true; [[ -n ${lvl:-} ]] && notify "$lvl" "$txt"; true; }
+import json, os, re, sys
+d = json.loads(sys.argv[1] or "{}")
+weg = "Testdaten gelöscht" if d.get("geloescht", not os.path.exists(sys.argv[3])) else "Testdaten NICHT gelöscht"
+v = d.get("vergleich") or {}
+vgl = (f" Vergleich mit Server: {v.get('gleich', 0)} gleich, {v.get('geaendert', 0)} seither geändert, "
+       f"{v.get('geloescht', 0)} seither gelöscht, {v.get('abweichend', 0)} abweichend.") if v else ""
+if d.get("ok"):
+    print(f"info Rücksicherungstest ok: Snapshot {d.get('snapshot')} ({d.get('snapshot_alter_h')} h alt), "
+          f"{d.get('dateien')} Dateien / {d.get('mb')} MB zurückgesichert und geprüft, Pflichtdateien vollständig, "
+          f"{d.get('sqlite')} Datenbanken intakt;{vgl} {weg}.")
+else:
+    err = ""
+    try: err = open(sys.argv[2], errors="replace").read()[-300:]
+    except OSError: pass
+    err = re.sub(r"rest:https?://[^@\s]*@", "rest:https://***@", err).replace("\n", " ").strip()
+    gruende = "; ".join(d.get("fehler") or ["Test lief nicht durch"])
+    extra = (" Fehlt: " + ", ".join(d["pflicht_fehlt"][:5])) if d.get("pflicht_fehlt") else ""
+    if d.get("abweichend"):
+        extra += " Abweichend: " + ", ".join(d["abweichend"][:5])
+    print(f"alarm Rücksicherungstest FEHLGESCHLAGEN: {gruende}.{extra}{vgl} {weg}. {err[:200]}")
+PY
+}
+
+case "${1:-}" in
+  prepare) prepare ;;
+  run) run ;;
+  finish) finish ;;
+  restoretest) restoretest ;;
+  restoretest-finish) restoretest_finish ;;
+  init) as_pbackup init ;;
+  snapshots) as_pbackup snapshots --compact ;;
+  status) cat "$STATE/run.json" 2>/dev/null; echo; cat "$PUB/status.json" 2>/dev/null; echo ;;
+  *) die "Aufruf: privatius-backup prepare|run|finish|restoretest|restoretest-finish|init|snapshots|status" ;;
+esac

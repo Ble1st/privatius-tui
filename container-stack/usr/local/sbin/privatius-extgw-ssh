@@ -1,0 +1,179 @@
+#!/usr/bin/python3 -I
+"""privatius-extgw-ssh 1.1.2 (2026-12-14) — Server für ext-gateway Phase 2 (SSH) verwalten. Als root.
+  liste
+  neu <name> <netbird-ip> [port]       Schlüssel erzeugen, Installer nach /root/privatius-remote/ schreiben
+  installer <name>                     Installer neu erzeugen (nach Updates von privatius-remote), Schlüssel bleibt
+  aktivieren <name> "<dienste>"        nach dem Installer: Host-Key pinnen, eintragen, Firewall, Neustart
+  dienste <name> "<dienste>"           Dienste-Liste im Gateway ändern (auf dem Server Installer neu laufen lassen)
+  aktionen <name> "<aktionen>"         erlaubte Aktionen: neustart (Dienst), updates, reboot
+                                       (updates/reboot zusätzlich auf dem Server: Installer mit --updates)
+  entfernen <name>
+
+1.1: Installer enthält privatius-remote 2.0 + privatius-remote-root (Container, SMART, Updates, Neustart).
+"""
+import ipaddress, json, os, re, shutil, subprocess, sys
+
+CFG = "/opt/privatius/ext-gateway/ext-gateway.json"
+CRED = "/var/lib/extgw-cred"
+KDIR = CRED + "/ssh"
+KH = KDIR + "/known_hosts"
+OUT = "/root/privatius-remote"
+NFT = "/etc/privatius/extgw.nft"
+SRC = "/usr/local/share/privatius-remote"
+UID = 300999                       # extgw-Container uid 1000
+SELF_IP = "<AICORE_NETBIRD_IP>"         # NetBird-Adresse von privatius-aicore (from= in authorized_keys)
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
+UNIT_RE = re.compile(r"[A-Za-z0-9@_.:-]{1,80}\.(?:service|timer|socket|target)")
+AKTIONEN = ("neustart", "updates", "reboot")
+
+
+def installer(n, key):
+    pub = open(key + ".pub").read().strip()
+    body = open(f"{SRC}/install-body.sh").read()
+    body = body.replace("@@REMOTE@@", open(f"{SRC}/privatius-remote").read().rstrip("\n"))
+    body = body.replace("@@ROOT@@", open(f"{SRC}/privatius-remote-root").read().rstrip("\n"))
+    body = body.replace("@@FROM@@", SELF_IP).replace("@@PUB@@", pub)
+    os.makedirs(OUT, mode=0o700, exist_ok=True)
+    out = f"{OUT}/privatius-remote-install-{n}.sh"
+    open(out, "w").write(open(f"{SRC}/install-head.sh").read() + body)
+    os.chmod(out, 0o644)
+    return out
+
+
+def die(m):
+    print("FEHLER:", m); sys.exit(1)
+
+
+def load():
+    return json.load(open(CFG, encoding="utf-8"))
+
+
+def save(c):
+    tmp = CFG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(c, f, ensure_ascii=False, indent=2); f.write("\n")
+    os.chmod(tmp, 0o644); os.replace(tmp, CFG)
+
+
+def units(s):
+    # 1.1.1: auch die kopierte Installer-Zeile ("Dienste: a.service b.service, Updates/Neustart: erlaubt") annehmen
+    s = re.split(r",?\s*Updates/Neustart:", s)[0]
+    # ... und einen mitkopierten Befehl ("$ /usr/local/sbin/privatius-extgw-ssh aktivieren <name> ...")
+    s = re.sub(r"^.*\b(?:aktivieren|dienste)\s+[a-z0-9-]+\s+", "", s).replace('"', " ").replace("'", " ")
+    s = re.sub(r"^.*Dienste:\s*", "", s).replace(",", " ")
+    if s.strip().startswith("(keine"):
+        s = ""
+    u = [x if "." in x else x + ".service" for x in s.split()]
+    bad = [x for x in u if not UNIT_RE.fullmatch(x)]
+    if bad:
+        die(f"ungültige Dienste: {bad}")
+    return u
+
+
+def nft(c):
+    hosts = (c.get("ssh") or {}).get("hosts") or {}
+    tn = c["truenas"]["host"]
+    lines = ["# privatius-extgw-ssh: Egress fuer ext-gateway (Benutzer extgw): TrueNAS 443 + SSH-Ziele (NetBird)",
+             "add table inet privatius_extgw", "delete table inet privatius_extgw", "table inet privatius_extgw {",
+             "\tchain output {", "\t\ttype filter hook output priority filter; policy accept;",
+             "\t\tmeta skuid != 990 accept", "\t\tct state established,related accept",
+             f"\t\tip daddr {tn} tcp dport 443 accept"]
+    for n, h in sorted(hosts.items()):
+        lines.append(f"\t\tip daddr {h['host']} tcp dport {int(h.get('port', 22))} accept  # ssh {n}")
+    lines += ["\t\tcounter reject", "\t}", "}"]
+    open(NFT, "w").write("\n".join(lines) + "\n")
+    subprocess.run(["nft", "-f", NFT], check=True)
+
+
+def restart():
+    subprocess.run(["systemctl", "--user", "-M", "extgw@", "restart", "ext-gateway"], check=True,
+                   stdout=subprocess.DEVNULL)
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return
+    c = load()
+    hosts = c.setdefault("ssh", {}).setdefault("hosts", {})
+    if a[0] == "liste":
+        for n, h in hosts.items():
+            print(f"{n}: {h['host']}:{h.get('port', 22)} Dienste: {' '.join(h.get('dienste', [])) or '-'}"
+                  f" · Aktionen: {' '.join(h.get('aktionen', ['neustart'])) or '-'}")
+        pend = [f[:-4] for f in os.listdir(KDIR) if f.endswith(".pub") and f[:-4] not in hosts] if os.path.isdir(KDIR) else []
+        if pend:
+            print("vorbereitet, noch nicht aktiviert:", ", ".join(pend))
+        return
+    if len(a) < 2 or not NAME_RE.fullmatch(a[1]):
+        die("Name: Kleinbuchstaben, Ziffern, Bindestrich")
+    n = a[1]
+    key = f"{KDIR}/{n}"
+    if a[0] == "neu":
+        if len(a) < 3:
+            die("neu <name> <netbird-ip> [port]")
+        ip = str(ipaddress.ip_address(a[2]))
+        port = int(a[3]) if len(a) > 3 else 22
+        os.makedirs(KDIR, exist_ok=True); os.chown(KDIR, UID, UID); os.chmod(KDIR, 0o700)
+        if not os.path.exists(key):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"privatius-extgw-{n}", "-f", key], check=True)
+        for f in (key, key + ".pub"):
+            os.chown(f, UID, UID)
+        os.chmod(key, 0o600)
+        out = installer(n, key)
+        json.dump({"host": ip, "port": port}, open(f"{KDIR}/{n}.ziel", "w"))
+        print(f"Schlüssel: {key}.pub\nInstaller: {out}\nAuf {n} als root: bash privatius-remote-install-{n}.sh \"<dienste>\" [--updates]\n"
+              f"Danach hier: privatius-extgw-ssh aktivieren {n} \"<dienste>\"\n"
+              f"NetBird-Regel nötig: privatius-aicore ({SELF_IP}) -> {n} TCP {port}")
+        return
+    if a[0] == "installer":
+        if not os.path.exists(key + ".pub"):
+            die(f"kein Schlüssel für {n} (erst: neu {n} <netbird-ip>)")
+        out = installer(n, key)
+        print(f"Installer: {out}\nAuf {n} als root erneut ausführen: bash privatius-remote-install-{n}.sh \"<dienste>\" [--updates]")
+        return
+    if a[0] == "aktionen":
+        if n not in hosts:
+            die(f"{n} ist nicht aktiviert")
+        akt = (a[2] if len(a) > 2 else "").split()
+        bad = [x for x in akt if x not in AKTIONEN]
+        if bad:
+            die(f"unbekannte Aktionen {bad}; erlaubt: {' '.join(AKTIONEN)}")
+        hosts[n]["aktionen"] = akt
+        save(c); restart()
+        print(f"{n}: Aktionen {' '.join(akt) or '(keine)'}"
+              + ("  — auf dem Server muss der Installer mit --updates gelaufen sein" if {"updates", "reboot"} & set(akt) else ""))
+        return
+    if a[0] in ("aktivieren", "dienste"):
+        dienste = units(a[2] if len(a) > 2 else "")
+        if a[0] == "dienste":
+            if n not in hosts:
+                die(f"{n} ist nicht aktiviert")
+            hosts[n]["dienste"] = dienste
+        else:
+            z = json.load(open(f"{KDIR}/{n}.ziel"))
+            r = subprocess.run(["ssh-keyscan", "-T", "10", "-t", "ed25519", "-p", str(z["port"]), z["host"]],
+                               capture_output=True, text=True)
+            ks = [l.split(None, 1)[1] for l in r.stdout.splitlines() if l and not l.startswith("#")]
+            if len(ks) != 1:
+                die(f"Host-Key von {z['host']}:{z['port']} nicht abrufbar (NetBird-Regel? sshd?)")
+            old = [l for l in (open(KH).read().splitlines() if os.path.exists(KH) else []) if not l.startswith(f"privatius-{n} ")]
+            open(KH, "w").write("\n".join(old + [f"privatius-{n} {ks[0]}"]) + "\n")
+            os.chown(KH, UID, UID); os.chmod(KH, 0o600)
+            fp = subprocess.run(["ssh-keygen", "-lf", "-"], input=f"x {ks[0]}", capture_output=True, text=True).stdout.split()[1]
+            print(f"Host-Key gepinnt: {fp}  (muss zur Ausgabe des Installers passen)")
+            hosts[n] = {**hosts.get(n, {}), "host": z["host"], "port": z["port"], "dienste": dienste}
+        save(c); nft(c); restart()
+        print(f"{n}: aktiv, Dienste: {' '.join(dienste) or '(nur Status)'}")
+        return
+    if a[0] == "entfernen":
+        hosts.pop(n, None); save(c); nft(c)
+        for f in (key, key + ".pub", f"{KDIR}/{n}.ziel"):
+            if os.path.exists(f):
+                os.unlink(f)
+        if os.path.exists(KH):
+            open(KH, "w").write("".join(l for l in open(KH) if not l.startswith(f"privatius-{n} ")))
+        restart(); print(f"{n} entfernt (auf dem Server: Installer mit --entfernen)")
+        return
+    die("unbekannter Befehl")
+
+
+main(sys.argv[1:])

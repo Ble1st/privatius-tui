@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Sonntagscheck sonntags 09:30 (nach Rücksicherungstest 06:00, vor Wochenbericht 10:00)
+
+[Timer]
+OnCalendar=Sun *-*-* 09:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

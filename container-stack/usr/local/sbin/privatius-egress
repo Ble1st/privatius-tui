@@ -1,0 +1,138 @@
+#!/usr/bin/python3 -I
+"""privatius-egress (2026-11-30) - Egress-Positivliste fuer den rootless Podman-Stack (User hermes).
+
+Alle Container (hermes-agent, llmproxy, signal-cli, email-gateway, ...) gehen ueber pasta als
+Host-uid von "hermes" nach aussen. Neue Verbindungen dieser uid sind nur erlaubt zu:
+  DNS (Resolver aus /etc/resolv.conf), Signal (443), Mistral (443), IONOS SMTP 587 / IMAP 993.
+Alles andere: reject + Log (begrenzt). Andere uids (root, sshd, dnf) sind nicht betroffen.
+
+  privatius-egress load       Tabelle anlegen (idempotent) + refresh
+  privatius-egress refresh    Hostnamen aufloesen, IPs in die Sets (Timeout 2 h, alte bleiben)
+  privatius-egress open [MIN] hermes befristet ganz freigeben (Image-Builds/Updates), Standard 30
+  privatius-egress close      Freigabe sofort beenden
+  privatius-egress unload     Tabelle entfernen (Notfall)
+  privatius-egress status     Kurzstatus
+"""
+import pwd, socket, subprocess, sys
+
+USER = "hermes"
+TABLE = "privatius_egress"
+TTL = "2h"
+ALLOW = {  # Hostname -> Ports
+    "chat.signal.org": [443], "grpc.chat.signal.org": [443], "ud-chat.signal.org": [443], "storage.signal.org": [443], "cdn.signal.org": [443],
+    "cdn2.signal.org": [443], "cdn3.signal.org": [443], "cdsi.signal.org": [443],
+    "svr2.signal.org": [443], "sfu.voip.signal.org": [443], "contentproxy.signal.org": [443],
+    "updates.signal.org": [443], "updates2.signal.org": [443],
+    "api.mistral.ai": [443], "api.eu.mistral.ai": [443],
+    "mistralaiblackforestprod.blob.core.windows.net": [443],  # 2026-12-03: Bilder von Mistral (geteilte Azure-IP)
+    "smtp.ionos.de": [587], "imap.ionos.de": [993],
+}
+
+
+def nft(script):
+    r = subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True)
+    if r.returncode != 0:
+        sys.exit(f"nft-Fehler: {r.stderr.strip()}")
+
+
+def resolvers():
+    out = []
+    for line in open("/etc/resolv.conf"):
+        p = line.split()
+        if len(p) >= 2 and p[0] == "nameserver":
+            out.append(p[1])
+    return out
+
+
+def load():
+    uid = pwd.getpwnam(USER).pw_uid
+    dns4 = [a for a in resolvers() if ":" not in a] or ["127.0.0.1"]
+    dns6 = [a for a in resolvers() if ":" in a]
+    d6 = f"\n\t\tip6 daddr {{ {', '.join(dns6)} }} meta l4proto {{ tcp, udp }} th dport 53 accept" if dns6 else ""
+    exists = subprocess.run(["nft", "list", "table", "inet", TABLE], capture_output=True).returncode == 0
+    if exists:   # Regeln neu, Sets (aufgeloeste IPs, offene Freigabe) behalten
+        pre = f"flush chain inet {TABLE} output\n"
+        sets = ""
+    else:
+        pre = ""
+        sets = f"""
+	set open_uid {{ type uid; flags timeout; }}
+	set allow4 {{ type ipv4_addr . inet_service; flags timeout; }}
+	set allow6 {{ type ipv6_addr . inet_service; flags timeout; }}"""
+    nft(pre + f"""table inet {TABLE} {{{sets}
+	chain output {{
+		type filter hook output priority filter; policy accept;
+		meta skuid != {uid} accept
+		ct state established,related accept
+		oif "lo" accept
+		meta skuid @open_uid accept
+		ip daddr {{ {', '.join(dns4)} }} meta l4proto {{ tcp, udp }} th dport 53 accept{d6}
+		meta l4proto tcp ip daddr . tcp dport @allow4 accept
+		meta l4proto tcp ip6 daddr . tcp dport @allow6 accept
+		limit rate 6/minute burst 10 packets log prefix "privatius-egress-drop: " level info
+		meta l4proto tcp reject with tcp reset
+		reject
+	}}
+}}
+""")
+    refresh()
+
+
+def refresh():
+    e4, e6, miss = set(), set(), []
+    for host, ports in ALLOW.items():
+        try:
+            addrs = {a[4][0] for a in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)}
+        except socket.gaierror:
+            miss.append(host)
+            continue
+        for a in addrs:
+            for p in ports:
+                (e6 if ":" in a else e4).add(f"{a} . {p}")
+    # 2026-12-02: "add element" verlaengert den Timeout vorhandener Eintraege NICHT. Deshalb in einer
+    # Transaktion add (damit delete nie fehlschlaegt), delete, add mit frischem Timeout.
+    s = ""
+    for name, els in (("allow4", e4), ("allow6", e6)):
+        if els:
+            plain = ", ".join(sorted(els))
+            timed = ", ".join(f"{e} timeout {TTL}" for e in sorted(els))
+            s += (f"add element inet {TABLE} {name} {{ {plain} }}\n"
+                  f"delete element inet {TABLE} {name} {{ {plain} }}\n"
+                  f"add element inet {TABLE} {name} {{ {timed} }}\n")
+    if s:
+        nft(s)
+    print(f"refresh: {len(e4)} IPv4-, {len(e6)} IPv6-Eintraege" + (f"; nicht aufloesbar: {', '.join(miss)}" if miss else ""))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "load":
+        load()
+    elif cmd == "refresh":
+        refresh()
+    elif cmd == "open":
+        mins = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+        uid = pwd.getpwnam(USER).pw_uid
+        nft(f"add element inet {TABLE} open_uid {{ {uid} timeout {mins}m }}\n")
+        print(f"hermes (uid {uid}) {mins} Minuten ohne Egress-Filter")
+    elif cmd == "close":
+        nft(f"flush set inet {TABLE} open_uid\n")
+        print("Freigabe beendet")
+    elif cmd == "unload":
+        subprocess.run(["nft", "delete", "table", "inet", TABLE])
+        print("Tabelle entfernt - hermes hat wieder ungefilterten Egress")
+    elif cmd == "status":
+        r = subprocess.run(["nft", "list", "table", "inet", TABLE], capture_output=True, text=True)
+        if r.returncode:
+            print("NICHT geladen")
+            return
+        t = r.stdout
+        print("geladen; offene Freigabe:", "ja" if "open_uid" in t and "timeout" in t.split("set open_uid")[1].split("}")[0].split("elements")[-1] and "elements" in t.split("set open_uid")[1].split("set allow4")[0] else "nein")
+        print("allow4:", t.split("set allow4")[1].split("set allow6")[0].count(" . "), "allow6:", t.split("set allow6")[1].split("chain output")[0].count(" . "))
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

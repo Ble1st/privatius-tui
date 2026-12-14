@@ -1,0 +1,22 @@
+[Unit]
+Description=privatius sandbox-gateway (Hermes-Terminal in Wegwerf-Containern ohne Netz; Benutzer sandbox)
+After=network.target user@983.service privatius-sandbox-egress.service
+Wants=user@983.service privatius-sandbox-egress.service
+
+[Service]
+User=sandbox
+Group=sandbox
+Environment=HOME=/var/lib/sandbox XDG_RUNTIME_DIR=/run/user/983 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/983/bus PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/var/lib/sandbox
+# eigener SELinux-Typ (Modul privatius_sandboxgw) über das Datei-Label des Skripts
+ExecStart=/opt/privatius/sandbox-gateway/sandbox_gateway.py
+Restart=always
+RestartSec=10
+ProtectHome=read-only
+ReadWritePaths=/var/lib/sandbox /srv/hermes-stack/run/sandbox /run/user/983
+ProtectSystem=full
+PrivateTmp=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

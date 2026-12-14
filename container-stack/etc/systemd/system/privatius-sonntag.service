@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Sonntagscheck (Selbsttest aller Hermes-Wege, Hermes-Update-Bericht)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-sonntag
+TimeoutStartSec=1200

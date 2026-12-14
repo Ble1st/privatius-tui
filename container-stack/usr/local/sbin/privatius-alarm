@@ -1,0 +1,169 @@
+#!/bin/bash
+# privatius-alarm 1.0.1 (2026-12-07; 1.0.1: sip brach beim ersten Mal stumm ab) — GroupAlarm + Telefon einrichten und prüfen (als root / mit sudo)
+#
+#   sudo privatius-alarm token          GroupAlarm Personal Access Token eingeben (verdeckt)
+#   sudo privatius-alarm sip            SIP-Passwort (verdeckt) eingeben; --alles: auch Server, Login, Rufnummer
+#   sudo privatius-alarm nummer [NR]    Nummer, die bei Alarm angerufen wird (Standard: deine Signal-Nummer)
+#   sudo privatius-alarm anruf an|aus   Anrufe bei Alarm ein-/ausschalten (Signal bleibt immer an)
+#   sudo privatius-alarm test           Probealarm: Signal-Meldung mit Code + Anruf (keine Meldung an GroupAlarm)
+#   sudo privatius-alarm status         Dienste, GroupAlarm-Anmeldung, SIP-Registrierung, letzter Anruf
+#
+# Geheimnisse gehen nie über die Kommandozeile oder den Chat, nur über die verdeckte Eingabe hier.
+set -euo pipefail
+umask 077
+cd /
+
+GA_UID=987; GA_CUID=400999; TEL_UID=986
+CRED=/var/lib/galarm-cred/groupalarm-token
+GA_CFG=/opt/privatius/galarm/galarm.json
+CTL=/var/lib/galarm-ctl
+TEL_CFG=/etc/privatius/telefon/telefon.json
+KONTO=/etc/privatius/telefon/asterisk/pjsip-konto.conf
+BROKER_CFG=/srv/hermes-stack/signal-broker.json
+SIPDATEN=/etc/privatius/telefon/sip-daten   # Server, Login, Rufnummer (ohne Passwort), nur auf dem Server
+
+[[ $EUID -eq 0 ]] || { echo "Bitte mit sudo aufrufen."; exit 1; }
+
+uctl() { systemctl --user -M "$1@" "${@:2}"; }
+neustart() { uctl "$1" restart "$2" && echo "  $2 neu gestartet"; }
+frage() { local p=$1 d=${2:-} a; read -r -p "$p${d:+ [$d]}: " a </dev/tty; echo "${a:-$d}"; }
+
+case "${1:-}" in
+token)
+  read -r -s -p "GroupAlarm Personal Access Token (Profil > Einstellungen > Persönliche Zugangstoken): " t </dev/tty; echo
+  t=$(printf '%s' "$t" | tr -d '[:space:]')
+  [[ -n $t && ${#t} -le 512 ]] || { echo "leer oder zu lang — nichts geändert"; exit 1; }
+  printf '%s\n' "$t" > "$CRED.neu"
+  chown "$GA_CUID:$GA_CUID" "$CRED.neu"; chmod 0400 "$CRED.neu"; chcon -t container_file_t -l s0 "$CRED.neu" 2>/dev/null || true
+  mv -f "$CRED.neu" "$CRED"
+  unset t
+  echo "  gespeichert (${CRED}); das Gateway liest es bei der nächsten Abfrage (<= 30 s)"
+  sleep 20; "$0" status | sed -n '/GroupAlarm/,/^$/p'
+  ;;
+sip)
+  # 1.0.2: Server, Login und Rufnummer stehen in $SIPDATEN (nur auf dem Server, nicht im Repo);
+  # abgefragt wird nur noch das Passwort. "privatius-alarm sip --alles" fragt alles neu ab.
+  srv= login= nr=
+  [[ -r $SIPDATEN ]] && . "$SIPDATEN"
+  srv=${SIP_SERVER:-}; login=${SIP_LOGIN:-}; nr=${SIP_NUMMER:-}
+  if [[ ${2:-} == --alles || -z $srv || -z $login || -z $nr ]]; then
+    srv=$(frage "SIP-Server" "${srv:-sip.sipload.com}")
+    login=$(frage "SIP-Login (z. B. sip123456)" "$login")
+    nr=$(frage "Eigene Rufnummer bei sipload (Absender, z. B. 0301234567)" "$nr")
+    [[ $nr == +49* ]] && nr="0${nr#+49}"
+    nr=${nr// /}
+  else
+    echo "  SIP-Konto: $login@$srv, Rufnummer ${nr:0:4}…${nr: -2}  (ändern: privatius-alarm sip --alles)"
+  fi
+  read -r -s -p "SIP-Passwort: " pw </dev/tty; echo
+  [[ -n $pw ]] || { echo "leer — nichts geändert"; exit 1; }
+  pw=${pw//;/\\;}
+  [[ $srv =~ ^[A-Za-z0-9.-]+$ && $login =~ ^[A-Za-z0-9._-]+$ && $nr =~ ^\+?[0-9]{6,20}$ && $pw != *$'\n'* ]] \
+    || { echo "Eingabe ungültig — nichts geändert"; exit 1; }
+  printf 'SIP_SERVER=%q\nSIP_LOGIN=%q\nSIP_NUMMER=%q\n' "$srv" "$login" "$nr" > "$SIPDATEN"; chmod 0600 "$SIPDATEN"
+  {
+    echo "; erzeugt von privatius-alarm sip am $(date -Is) — enthält das SIP-Passwort, nicht ins Repo"
+    printf '[sipload-auth]\ntype = auth\nauth_type = userpass\nusername = %s\npassword = %s\n\n' "$login" "$pw"
+    printf '[sipload-reg]\ntype = registration\ntransport = transport-udp\noutbound_auth = sipload-auth\n'
+    printf 'server_uri = sip:%s\nclient_uri = sip:%s@%s\ncontact_user = %s\n' "$srv" "$login" "$srv" "$login"
+    printf 'retry_interval = 60\nforbidden_retry_interval = 600\nfatal_retry_interval = 600\nexpiration = 600\n'
+    printf 'line = yes\nendpoint = sipload\n\n'
+    printf '[sipload]\ntype = aor\ncontact = sip:%s\nqualify_frequency = 30\n\n' "$srv"
+    printf '[sipload]\ntype = endpoint\ntransport = transport-udp\ncontext = eingehend\ndisallow = all\nallow = alaw,ulaw\n'
+    printf 'outbound_auth = sipload-auth\naors = sipload\nfrom_user = %s\nfrom_domain = %s\ncallerid = <%s>\n' "$nr" "$srv" "$nr"
+    printf 'dtmf_mode = rfc4733\ndirect_media = no\nrtp_symmetric = yes\nforce_rport = yes\nrewrite_contact = yes\ntrust_id_inbound = yes\n\n'
+    printf '[sipload-identify]\ntype = identify\nendpoint = sipload\nmatch = %s\n' "$srv"
+  } > "$KONTO.neu"
+  unset pw
+  chown "$TEL_UID:$TEL_UID" "$KONTO.neu"; chmod 0400 "$KONTO.neu"; chcon -t container_file_t -l s0 "$KONTO.neu" 2>/dev/null || true
+  mv -f "$KONTO.neu" "$KONTO"
+  neustart telefon asterisk
+  echo "  warte auf die SIP-Registrierung ..."; sleep 8
+  "$0" status | sed -n '/SIP/,/^$/p'
+  ;;
+nummer)
+  nr=${2:-}
+  if [[ -z $nr ]]; then
+    sig=$(python3 -I -c "import json;print(json.load(open('$BROKER_CFG')).get('recipient',''))" 2>/dev/null || true)
+    [[ $sig == +49* ]] && sig="0${sig#+49}"
+    nr=$(frage "Nummer, die bei Alarm angerufen wird" "$sig")
+  fi
+  [[ $nr =~ ^\+?[0-9]{6,20}$ ]] || { echo "ungültig (nur Ziffern, optional +)"; exit 1; }
+  python3 -I - "$TEL_CFG" "$nr" <<'PY'
+import json, sys
+p, nr = sys.argv[1], sys.argv[2]
+c = json.load(open(p))
+c["ziel"] = nr
+open(p + ".neu", "w").write(json.dumps(c, indent=2) + "\n")
+PY
+  chown "$TEL_UID:$TEL_UID" "$TEL_CFG.neu"; chmod 0400 "$TEL_CFG.neu"; chcon -t container_file_t -l s0 "$TEL_CFG.neu" 2>/dev/null || true
+  mv -f "$TEL_CFG.neu" "$TEL_CFG"
+  neustart telefon telefon
+  echo "  Alarm-Anrufe gehen an: ${nr:0:4}…${nr: -2}"
+  ;;
+anruf)
+  case "${2:-}" in an) v=true ;; aus) v=false ;; *) echo "privatius-alarm anruf an|aus"; exit 2 ;; esac
+  python3 -I - "$GA_CFG" "$v" <<'PY'
+import json, sys
+p = sys.argv[1]
+c = json.load(open(p))
+c["anruf"] = sys.argv[2] == "true"
+open(p + ".neu", "w").write(json.dumps(c, indent=2) + "\n")
+PY
+  chmod 0644 "$GA_CFG.neu"; chcon -t container_file_t -l s0 "$GA_CFG.neu" 2>/dev/null || true
+  mv -f "$GA_CFG.neu" "$GA_CFG"
+  neustart galarm groupalarm-gateway
+  ;;
+test)
+  n=$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  printf '{"nonce":"%s"}\n' "$n" > "$CTL/test.neu"; chmod 0644 "$CTL/test.neu"
+  chcon -t container_file_t -l s0 "$CTL/test.neu" 2>/dev/null || true
+  mv -f "$CTL/test.neu" "$CTL/test"
+  echo "  Probealarm ausgelöst: Signal-Meldung mit Code kommt gleich, Anruf parallel (falls eingeschaltet)."
+  echo "  Antworten mit /ja <code> bzw. /nein <code> oder am Telefon mit 1 / 2. Es geht nichts an GroupAlarm."
+  ;;
+status)
+  echo "Dienste"
+  for x in galarm:groupalarm-gateway telefon:asterisk telefon:telefon; do
+    printf '  %-20s %s\n' "${x#*:}" "$(uctl "${x%%:*}" is-active "${x#*:}" 2>/dev/null || true)"
+  done
+  echo; echo "GroupAlarm"
+  python3 -I - <<'PY'
+import json, time
+try:
+    s = json.load(open("/var/lib/galarm-state/status.json"))
+except Exception as e:
+    print("  kein Status:", type(e).__name__); raise SystemExit
+alt = int(time.time()) - int(s.get("letzte_ok") or 0)
+print(f"  Token: {'ja' if s.get('token') else 'FEHLT'} · angemeldet: {'ja' if s.get('angemeldet') else 'nein'}"
+      f" · letzte Abfrage: {str(alt) + ' s' if s.get('letzte_ok') else 'nie'} · offene Alarme: {s.get('offen')}")
+if s.get("fehler"):
+    print("  Fehler:", s["fehler"])
+if s.get("gesperrt"):
+    print("  /ja und /nein gesperrt (falsche Codes)")
+PY
+  echo; echo "SIP"
+  if [[ -s $KONTO ]]; then
+    ( cd /tmp && sudo -u telefon XDG_RUNTIME_DIR=/run/user/$TEL_UID podman exec asterisk asterisk -rx 'pjsip show registrations' 2>&1 \
+      | grep -E 'sipload|Registered|Rejected|Unregistered|Auth' | sed 's/^/  /' ) || echo "  Asterisk nicht erreichbar"
+  else
+    echo "  noch kein SIP-Zugang (sudo privatius-alarm sip)"
+  fi
+  echo; echo "Telefon"
+  python3 -I - <<'PY'
+import json, time
+c = json.load(open("/etc/privatius/telefon/telefon.json"))
+print("  Zielnummer:", (c["ziel"][:4] + "…" + c["ziel"][-2:]) if c.get("ziel") else "FEHLT (sudo privatius-alarm nummer)")
+try:
+    l = json.load(open("/var/lib/telefon-state/letzter.json"))
+    print(f"  letzter Anruf: {time.strftime('%d.%m. %H:%M', time.localtime(l['ts']))} · {l['ergebnis']} · {l['sekunden']} s")
+except Exception:
+    print("  noch kein Anruf")
+PY
+  echo
+  ;;
+*)
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+  ;;
+esac

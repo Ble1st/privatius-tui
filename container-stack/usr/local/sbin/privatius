@@ -1,0 +1,894 @@
+#!/usr/bin/python3 -I
+"""privatius 1.2 (2026-12-14; 1.2: Bereich Pentest, Wartung, Images) — zentrales Menü (TUI) für alle privatius-Werkzeuge auf privatius-aicore. Als root:
+
+    privatius            Menü öffnen (whiptail)
+
+Ruft nur die vorhandenen Werkzeuge auf (privatius-stack, -health, -alarm, -telefon, -backup, -egress,
+-alarm-egress, -extgw-ssh, cscli) und zeigt Logs/Zustände an. Geheimnisse werden nie hier abgefragt,
+sondern von den Werkzeugen selbst verdeckt. Die Werkzeuge bleiben einzeln aufrufbar.
+
+Sicherheit: importiert nur root-eigene Dateien (ext_gateway.py für die Auswertung), nie etwas aus
+Verzeichnissen, auf die Container schreiben können. Angebundene Server werden nur lesend abgefragt
+(status, container, smart, update-status, logs freigegebener Dienste) — Updates/Neustarts dort laufen
+weiter über Hermes + Bestätigungscode, damit das ext-gateway sie verfolgt.
+"""
+import datetime as dt
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+TITEL = "privatius-aicore"
+SBIN = "/usr/local/sbin"
+STACK = "/srv/hermes-stack"
+EXT_CFG = "/opt/privatius/ext-gateway/ext-gateway.json"
+EXT_PY = "/opt/privatius/ext-gateway/ext_gateway.py"
+EXT_STATE = "/var/lib/extgw-state"
+EXT_CRED = "/var/lib/extgw-cred/ssh"
+KILLSWITCH = f"{STACK}/run/killswitch/llmproxy.disabled"
+RUHE = f"{STACK}/run/guard/hermes-ruhemodus"
+UIDS = {"hermes": 993, "webgw": 991, "extgw": 990, "galarm": 987, "telefon": 986, "voicebr": 985, "pbackup": 989}
+DIENSTE = [  # (Benutzer, Unit, Beschreibung)
+    ("hermes", "hermes-agent", "Hermes (Agent)"), ("hermes", "llmproxy", "llmproxy (Modelle, Guard)"),
+    ("hermes", "signal-broker", "Signal-Broker"), ("hermes", "signal-cli", "signal-cli"),
+    ("hermes", "signal-rpc-filter", "Signal-RPC-Filter"), ("hermes", "email-gateway", "E-Mail-Gateway"),
+    ("hermes", "radicale", "Kalender (Radicale)"), ("hermes", "piper-tts", "Sprachausgabe (Piper)"),
+    ("webgw", "web-gateway", "Web-Gateway"), ("webgw", "searxng", "SearXNG"),
+    ("extgw", "ext-gateway", "ext-gateway (TrueNAS, Server)"),
+    ("galarm", "groupalarm-gateway", "GroupAlarm-Gateway"), ("telefon", "asterisk", "Asterisk (SIP)"),
+    ("telefon", "telefon", "Telefon (Alarm-Anrufe)"), ("voicebr", "sprachbruecke", "Sprachbrücke (Hermes am Telefon)"),
+]
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
+UNIT_RE = re.compile(r"[A-Za-z0-9@_.:-]{1,80}\.(?:service|timer|socket|target)")
+
+
+# ---------------------------------------------------------------- whiptail
+def groesse():
+    s = shutil.get_terminal_size((100, 30))
+    return max(min(s.lines - 2, 40), 15), max(min(s.columns - 4, 110), 60)
+
+
+def wt(args):
+    h, w = groesse()
+    args = [str(a).replace("{H}", str(h)).replace("{W}", str(w)) for a in args]
+    r = subprocess.run(["whiptail", "--title", TITEL, "--backtitle", "privatius · zentrales Menü (Esc = zurück)"] + args,
+                       stderr=subprocess.PIPE, text=True)
+    return r.returncode, r.stderr.strip()
+
+
+def menu(text, items):
+    h, w = groesse()
+    args = ["--menu", text, "{H}", "{W}", str(min(len(items), h - 8))]
+    for tag, desc in items:
+        args += [tag, desc]
+    rc, out = wt(args)
+    return out if rc == 0 else None
+
+
+def frage(text, vorgabe=""):
+    rc, out = wt(["--inputbox", text, "12", "{W}", vorgabe])
+    return out.strip() if rc == 0 else None
+
+
+def ja(text, nein_vorgabe=True):
+    rc, _ = wt(["--yesno", text] + (["--defaultno"] if nein_vorgabe else []) + ["14", "{W}"])
+    return rc == 0
+
+
+def info(text):
+    wt(["--msgbox", text, "{H}", "{W}"])
+
+
+def auswahl(text, optionen):
+    """Checkliste -> Liste der gewählten Tags (oder None bei Abbruch)."""
+    args = ["--separate-output", "--checklist", text, "{H}", "{W}", str(len(optionen))]
+    for tag, desc, an in optionen:
+        args += [tag, desc, "ON" if an else "OFF"]
+    rc, out = wt(args)
+    return out.split() if rc == 0 else None
+
+
+# ---------------------------------------------------------------- Ausführen / Anzeigen
+def clear():
+    subprocess.run(["clear"])
+
+
+def pause():
+    try:
+        input("\n— Weiter mit Enter —")
+    except EOFError:
+        pass
+
+
+def ausfuehren(cmd, text=None, warten=True):
+    """Werkzeug direkt im Terminal ausführen (interaktiv, z. B. verdeckte Eingaben)."""
+    clear()
+    print(f"$ {' '.join(cmd)}" + (f"\n{text}" if text else "") + "\n")
+    try:
+        rc = subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        rc = 130
+    if warten:
+        print(f"\n(Rückgabewert {rc})" if rc else "")
+        pause()
+    return rc
+
+
+def zeigen(cmds, ende=True, titel=None):
+    """Ausgabe eines oder mehrerer Befehle in less zeigen (q = zurück, / = suchen)."""
+    if isinstance(cmds[0], str):
+        cmds = [cmds]
+    teile = [f"### {titel}\n" if titel else ""]
+    for c in cmds:
+        if callable(c):
+            try:
+                teile.append(c())
+            except Exception as e:
+                teile.append(f"(Fehler: {type(e).__name__}: {e})\n")
+            continue
+        r = subprocess.run(c, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        teile.append(f"$ {' '.join(c)}\n{r.stdout}\n")
+    lesen("".join(teile), ende)
+
+
+def lesen(text, ende=False):
+    clear()
+    p = subprocess.Popen(["less", "-R", "-S", "-X", "-F"] + (["+G"] if ende else []), stdin=subprocess.PIPE, text=True)
+    try:
+        p.communicate(text)
+    except KeyboardInterrupt:
+        p.kill()
+
+
+def journal(args, n=500):
+    return ["journalctl", "--no-pager", "-o", "short-iso", "-n", str(n)] + args
+
+
+# ---------------------------------------------------------------- ext-gateway (nur root-eigene Datei importieren)
+_gw = None
+
+
+def gw():
+    global _gw
+    if _gw is None:
+        st = os.stat(EXT_PY)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise RuntimeError(f"{EXT_PY} gehört nicht root oder ist beschreibbar — nicht importiert")
+        sp = importlib.util.spec_from_file_location("ext_gateway", EXT_PY)
+        _gw = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(_gw)
+    return _gw
+
+
+def ext_cfg():
+    with open(EXT_CFG, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def server_namen():
+    return sorted(((ext_cfg().get("ssh") or {}).get("hosts") or {}).keys())
+
+
+def ext_ssh(name, befehl, timeout=120):
+    h = ext_cfg()["ssh"]["hosts"][name]
+    argv = ["ssh", "-F", "/dev/null", "-T", "-i", f"{EXT_CRED}/{name}", "-o", "IdentitiesOnly=yes",
+            "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={EXT_CRED}/known_hosts", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", f"HostKeyAlias=privatius-{name}", "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=10",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+            "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RequestTTY=no",
+            "-o", "LogLevel=ERROR", "-o", "PasswordAuthentication=no",
+            "-p", str(int(h.get("port", 22))), "-l", h.get("user", "privatius-remote"), h["host"], "--", befehl]
+    r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, text=True, errors="replace")
+    if r.returncode:
+        return None, (r.stdout.strip().splitlines()[:1] or [r.stderr.strip()[:300] or f"Fehler {r.returncode}"])[0]
+    return gw().ssh_clean(r.stdout.encode(), 1 << 20), None
+
+
+def n1(v, d=1):
+    return "?" if v is None else (f"{v:.{d}f}".replace(".", ",") if isinstance(v, float) else str(v))
+
+
+def fmt_status(name, d):
+    out = [f"{name} ({d.get('hostname', '?')}) · {d.get('os', '?')} · Kernel {d.get('kernel', '?')} · {d.get('virt') or ''}",
+           f"  läuft seit {n1(d.get('uptime_tage'))} Tagen · CPU {d.get('cpus', '?')} Kerne ({d.get('cpu', '?')}) · "
+           f"Last {', '.join(n1(x, 2) for x in d.get('last') or [])} · {d.get('prozesse', '?')} Prozesse"
+           + (f" · {d['temp_c']} °C" if d.get("temp_c") else ""),
+           f"  RAM {n1(d.get('ram_belegt_gb'))}/{n1(d.get('ram_gb'))} GB ({d.get('ram_frei_pct', '?')} % frei) · "
+           f"Swap {n1(d.get('swap_gb'))} GB ({d.get('swap_belegt_pct', '?')} % belegt)", "  Platten:"]
+    for p in d.get("platten") or []:
+        out.append(f"    {p['mount']:<20} {p['belegt_pct']:>3} %  {n1(p.get('frei_gb'))} von {n1(p.get('groesse_gb'))} GB frei"
+                   + (f"  · voll in ~{p['voll_in_tagen']:.0f} Tagen" if p.get("voll_in_tagen") is not None else ""))
+    for u, s in (d.get("dienste") or {}).items():
+        out.append(f"  Dienst {u}: {s}")
+    out.append(f"  Fehlgeschlagen: {', '.join(d.get('fehlgeschlagen') or []) or 'keine'}")
+    out.append(f"  Updates: {d.get('updates', '?')} (Sicherheit: {d.get('updates_sicherheit', '?')})"
+               + (" · Neustart nötig" if d.get("neustart_noetig") else "")
+               + (" · Updates/Neustart freigegeben" if d.get("updates_erlaubt") else ""))
+    if d.get("remote_version") is None:
+        out.append("  (altes privatius-remote — Installer neu ausführen für Container/SMART/Updates)")
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------- Bereiche
+def uebersicht():
+    def lage():
+        z = []
+        z.append(f"Notaus: {'AKTIV' if os.path.exists(KILLSWITCH) else 'aus'} · Ruhemodus: {'AKTIV' if os.path.exists(RUHE) else 'aus'}")
+        try:
+            st = json.load(open(f"{EXT_STATE}/state.json"))
+            for n, s in (st.get("ssh_status") or {}).items():
+                z.append(f"Server {n}: {'erreichbar' if s.get('erreichbar') else 'NICHT erreichbar'} ({s.get('zeit')}) · "
+                         f"Probleme: {'; '.join(s.get('probleme') or []) or 'keine'}")
+        except (OSError, ValueError):
+            z.append("Server: kein Zustand")
+        try:
+            t = json.load(open(f"{EXT_STATE}/status.json"))
+            z.append(f"TrueNAS: {'erreichbar' if t.get('erreichbar') else 'NICHT erreichbar'} ({t.get('zeit')}) · "
+                     f"Probleme: {'; '.join(t.get('probleme') or []) or 'keine'}")
+        except (OSError, ValueError):
+            z.append("TrueNAS: kein Zustand")
+        r = subprocess.run(["cscli", "decisions", "list", "-o", "raw"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        z.append(f"CrowdSec: {max(len(r.stdout.splitlines()) - 1, 0)} lokale Sperren")
+        return "\n".join(z) + "\n\n"
+    zeigen([[f"{SBIN}/privatius-stack", "status"], lage, [f"{SBIN}/privatius-health", "test"],
+            [f"{SBIN}/privatius-alarm", "status"], [f"{SBIN}/privatius-telefon", "status"],
+            ["systemctl", "list-timers", "privatius*", "--no-pager"]], ende=False, titel="Übersicht")
+
+
+def bereich_stack():
+    while True:
+        w = menu("Container-Stack", [("status", "Status aller Dienste"), ("alles", "Alles neu starten"),
+                                     ("teil", "Einen Teil neu starten (web, ext, alarm, hermes)"),
+                                     ("images", "Images aus Docker Hub: prüfen, aktualisieren, zurück")])
+        if w is None:
+            return
+        if w == "images":
+            bereich_images()
+        if w == "status":
+            zeigen([f"{SBIN}/privatius-stack", "status"], ende=False)
+        elif w == "alles" and ja("Den ganzen Stack neu starten? Hermes, Signal und Telefon sind ~1 Min weg."):
+            ausfuehren([f"{SBIN}/privatius-stack", "neustart"])
+        elif w == "teil":
+            t = menu("Welchen Teil?", [("web", "web-gateway + SearXNG"), ("ext", "ext-gateway"),
+                                       ("alarm", "Asterisk, Telefon, GroupAlarm, Sprachbrücke"), ("hermes", "Hermes-Pod")])
+            if t and ja(f"Teil '{t}' neu starten?"):
+                ausfuehren([f"{SBIN}/privatius-stack", "neustart", t])
+
+
+def bereich_logs():
+    while True:
+        items = [(f"u:{u}:{n}", f"{d}") for u, n, d in DIENSTE] + [
+            ("audit", "ext-gateway: Audit (Anfragen von Hermes, Aktionen)"),
+            ("health", "Überwachung (privatius-health, alle 5 Min)"), ("backup", "Backup + Restore-Test"),
+            ("crowdsec", "CrowdSec + Firewall-Sperre"), ("sshd", "SSH-Anmeldungen"),
+            ("drops", "Firewall: verworfene Verbindungen (Egress)"), ("fehler", "System: Fehler seit Start"),
+            ("server", "Angebundener Server: Logs eines freigegebenen Dienstes")]
+        w = menu("Logs (in less: q = zurück, / = suchen, G = Ende)", items)
+        if w is None:
+            return
+        if w.startswith("u:"):
+            _, u, n = w.split(":")
+            zeigen(journal([f"_UID={UIDS[u]}", f"_SYSTEMD_USER_UNIT={n}.service"], 2000))
+        elif w == "audit":
+            zeigen(["tail", "-n", "1000", f"{EXT_STATE}/audit.jsonl"])
+        elif w == "health":
+            zeigen(journal(["-u", "privatius-health.service", "-u", "privatius-spool.service", "-u", "privatius-bericht.service"], 1000))
+        elif w == "backup":
+            zeigen(journal(["-u", "privatius-backup.service", "-u", "privatius-restoretest.service"], 1500))
+        elif w == "crowdsec":
+            zeigen([journal(["-u", "crowdsec.service", "-u", "crowdsec-firewall-bouncer.service"], 300),
+                    ["tail", "-n", "300", "/var/log/crowdsec.log"], ["cscli", "alerts", "list", "-l", "50"]])
+        elif w == "sshd":
+            zeigen(journal(["-u", "sshd.service"], 1000))
+        elif w == "drops":
+            zeigen(["bash", "-c", "journalctl -k --no-pager -o short-iso -n 5000 | grep -E 'privatius-[a-z]+-drop' | tail -n 500"])
+        elif w == "fehler":
+            zeigen(journal(["-b", "-p", "err"], 1000))
+        elif w == "server":
+            bereich_logs_server()
+
+
+def server_waehlen(auch_vorbereitet=False):
+    namen = server_namen()
+    if auch_vorbereitet and os.path.isdir(EXT_CRED):
+        namen += sorted(f[:-4] for f in os.listdir(EXT_CRED) if f.endswith(".pub") and f[:-4] not in namen)
+    if not namen:
+        info("Noch kein Server eingerichtet (Server → Neu).")
+        return None
+    return menu("Welcher Server?", [(n, n + ("" if n in server_namen() else "  (vorbereitet)")) for n in namen])
+
+
+def bereich_server():
+    X = f"{SBIN}/privatius-extgw-ssh"
+    while True:
+        w = menu("Server über das ext-gateway (SSH, nur NetBird)", [
+            ("liste", "Liste + letzte Hintergrund-Prüfung"), ("lage", "Lage eines Servers jetzt abfragen"),
+            ("container", "Container eines Servers"), ("smart", "SMART-Werte eines Servers"),
+            ("updates", "Stand des letzten Update-Laufs"), ("logs", "Logs eines freigegebenen Dienstes"),
+            ("neu", "Neu anbinden: Schlüssel + Installer erzeugen"), ("installer", "Installer neu erzeugen"),
+            ("aktivieren", "Aktivieren (Host-Key pinnen, Firewall)"), ("dienste", "Freigegebene Dienste ändern"),
+            ("aktionen", "Erlaubte Aktionen ändern (neustart, updates, reboot)"), ("entfernen", "Server entfernen"),
+            ("hilfe", "Anleitung (Ablauf)")])
+        if w is None:
+            return
+        if w == "liste":
+            def letzte():
+                try:
+                    st = json.load(open(f"{EXT_STATE}/state.json")).get("ssh_status") or {}
+                except (OSError, ValueError):
+                    return "kein Zustand\n"
+                return "\nLetzte Hintergrund-Prüfung:\n" + json.dumps(st, ensure_ascii=False, indent=2) + "\n"
+            zeigen([[X, "liste"], letzte], ende=False)
+        elif w in ("lage", "container", "smart", "updates"):
+            n = server_waehlen()
+            if not n:
+                continue
+            befehl = {"lage": "status", "container": "container", "smart": "smart", "updates": "update-status"}[w]
+            clear(); print(f"Frage {n} ab ({befehl}) …")
+            out, err = ext_ssh(n, befehl, timeout=320)
+            if err:
+                info(f"{n}: {err}")
+                continue
+            g = gw()
+            if w == "lage":
+                d = g.parse_status(out, {})
+                for p in d.get("platten") or []:
+                    hist = ((json.load(open(f"{EXT_STATE}/state.json")).get("ssh_platten_verlauf") or {}).get(n) or {}).get(p["mount"]) or []
+                    p["voll_in_tagen"] = g.prognose_tage([(t, u) for t, u in hist], p.get("_avail") or 0, dt.datetime.now().timestamp())
+                lesen(fmt_status(n, d))
+            elif w == "container":
+                lesen(json.dumps(g.parse_container(out), ensure_ascii=False, indent=2))
+            elif w == "smart":
+                lesen(json.dumps(g.parse_smart(out), ensure_ascii=False, indent=2))
+            else:
+                lesen(json.dumps(g.parse_update(out), ensure_ascii=False, indent=2))
+        elif w == "logs":
+            bereich_logs_server()
+        elif w == "neu":
+            n = frage("Name des Servers (Kleinbuchstaben, Ziffern, Bindestrich):")
+            if not n or not NAME_RE.fullmatch(n):
+                if n:
+                    info("Ungültiger Name.")
+                continue
+            ip = frage(f"NetBird-IP von {n} (auf dem Server: netbird status | grep 'NetBird IP'):", "100.")
+            if not ip:
+                continue
+            port = frage("SSH-Port:", "22") or "22"
+            ausfuehren([X, "neu", n, ip, port])
+        elif w == "installer":
+            n = server_waehlen(auch_vorbereitet=True)
+            if n:
+                ausfuehren([X, "installer", n])
+        elif w == "aktivieren":
+            n = server_waehlen(auch_vorbereitet=True)
+            if not n:
+                continue
+            ds = frage(f"Dienste auf {n}, wie beim Installer (leer = nur Status):", "")
+            if ds is None:
+                continue
+            if ja(f"{n} aktivieren? Danach den angezeigten Host-Key mit der Ausgabe des Installers vergleichen!", False):
+                ausfuehren([X, "aktivieren", n, ds], "Host-Key muss mit der Ausgabe des Installers übereinstimmen — "
+                                                     "sonst sofort Server → Entfernen.")
+        elif w == "dienste":
+            n = server_waehlen()
+            if not n:
+                continue
+            alt = " ".join(ext_cfg()["ssh"]["hosts"][n].get("dienste") or [])
+            ds = frage(f"Dienste auf {n} (Leerzeichen getrennt). Auf dem Server den Installer mit derselben Liste ausführen:", alt)
+            if ds is not None and all(UNIT_RE.fullmatch(x if "." in x else x + ".service") for x in ds.split()):
+                ausfuehren([X, "dienste", n, ds])
+        elif w == "aktionen":
+            n = server_waehlen()
+            if not n:
+                continue
+            alt = ext_cfg()["ssh"]["hosts"][n].get("aktionen", ["neustart"])
+            a = auswahl(f"Aktionen für {n} (immer nur mit Bestätigungscode; updates/reboot auch auf dem Server "
+                        "per Installer --updates freigeben):",
+                        [("neustart", "freigegebenen Dienst neu starten", "neustart" in alt),
+                         ("updates", "Updates einspielen", "updates" in alt),
+                         ("reboot", "Server neu starten", "reboot" in alt)])
+            if a is not None:
+                ausfuehren([X, "aktionen", n, " ".join(a)])
+        elif w == "entfernen":
+            n = server_waehlen(auch_vorbereitet=True)
+            if n and ja(f"{n} entfernen (Schlüssel, Pin, Firewall-Regel)? Auf dem Server danach den Installer mit --entfernen."):
+                ausfuehren([X, "entfernen", n])
+        elif w == "hilfe":
+            info("Server anbinden:\n\n1. Server → Neu (Name, NetBird-IP des ZIELS)\n"
+                 "2. Installer auf das Ziel kopieren und als root ausführen:\n"
+                 "   bash privatius-remote-install-<name>.sh \"<dienste>\" [--updates]\n"
+                 "   Host-Key aus der Ausgabe notieren.\n"
+                 "3. Server → Aktivieren (gleiche Dienste), Host-Key vergleichen.\n"
+                 "4. Server → Aktionen (optional updates/reboot).\n"
+                 "5. In Signal: /server <name>\n\n"
+                 "NetBird-Regel nötig: privatius-aicore → Ziel TCP 22.\n"
+                 "Ausführlich: container-stack/docs/ssh-ziele.md")
+
+
+def bereich_logs_server():
+    n = server_waehlen()
+    if not n:
+        return
+    ds = ext_cfg()["ssh"]["hosts"][n].get("dienste") or []
+    if not ds:
+        info(f"Auf {n} sind keine Dienste für Logs freigegeben.")
+        return
+    d = menu(f"Dienst auf {n}", [(x, x) for x in ds])
+    if d:
+        z = frage("Wie viele Zeilen (1–200)?", "200") or "200"
+        if not z.isdigit() or not 1 <= int(z) <= 200:
+            return
+        out, err = ext_ssh(n, f"logs {d} {z}")
+        lesen(out if err is None else f"Fehler: {err}\n", ende=True)
+
+
+def bereich_truenas():
+    def st():
+        return json.dumps(json.load(open(f"{EXT_STATE}/status.json")), ensure_ascii=False, indent=2) + "\n"
+    zeigen([st], ende=False, titel="TrueNAS — letzte Hintergrund-Prüfung des ext-gateway (alle 15 Min). "
+                                   "Frisch: in Signal /truenas")
+
+
+def bereich_alarm():
+    A = f"{SBIN}/privatius-alarm"
+    while True:
+        w = menu("GroupAlarm + Alarm-Anruf", [
+            ("status", "Status (GroupAlarm, SIP, Telefon)"), ("test", "Probealarm (Signal + Anruf, nichts an GroupAlarm)"),
+            ("an", "Alarm-Anrufe einschalten"), ("aus", "Alarm-Anrufe ausschalten (Signal bleibt)"),
+            ("nummer", "Zielnummer für Alarm-Anrufe"), ("token", "GroupAlarm-Token eingeben (verdeckt)"),
+            ("sip", "SIP-Passwort eingeben (verdeckt)"), ("sipalles", "SIP-Zugang komplett neu eingeben"),
+            ("egress", "Egress-Regeln (Status)")])
+        if w is None:
+            return
+        if w == "status":
+            zeigen([A, "status"], ende=False)
+        elif w == "test" and ja("Probealarm auslösen? Es kommt eine Signal-Nachricht und ein Anruf.", False):
+            ausfuehren([A, "test"])
+        elif w in ("an", "aus"):
+            ausfuehren([A, "anruf", w])
+        elif w == "nummer":
+            ausfuehren([A, "nummer"], "Leer lassen + Enter = Vorschlag übernehmen.")
+        elif w == "token":
+            ausfuehren([A, "token"])
+        elif w == "sip":
+            ausfuehren([A, "sip"])
+        elif w == "sipalles":
+            ausfuehren([A, "sip", "--alles"])
+        elif w == "egress":
+            zeigen([f"{SBIN}/privatius-alarm-egress", "status"], ende=False)
+
+
+def bereich_telefon():
+    T = f"{SBIN}/privatius-telefon"
+    while True:
+        w = menu("Hermes am Telefon", [("status", "Status"), ("pin", "PIN setzen (verdeckt)"),
+                                       ("erlaubt", "Erlaubte Anrufernummer"), ("entsperren", "PIN-Sperre aufheben")])
+        if w is None:
+            return
+        if w == "status":
+            zeigen([T, "status"], ende=False)
+        elif w == "erlaubt":
+            ausfuehren([T, "erlaubt"], "Leer lassen + Enter = Vorschlag übernehmen.")
+        else:
+            ausfuehren([T, w])
+
+
+def bereich_backup():
+    B = f"{SBIN}/privatius-backup"
+    while True:
+        w = menu("Backup (restic → TrueNAS)", [("status", "Status"), ("snapshots", "Snapshots anzeigen"),
+                                               ("jetzt", "Backup jetzt starten"), ("restoretest", "Restore-Test jetzt starten"),
+                                               ("timer", "Zeitpläne")])
+        if w is None:
+            return
+        if w in ("status", "snapshots"):
+            zeigen([B, w], ende=False)
+        elif w == "jetzt" and ja("Backup jetzt starten? Läuft im Hintergrund, Ergebnis per Signal."):
+            ausfuehren(["systemctl", "start", "--no-block", "privatius-backup.service"], "Gestartet. Log: Logs → Backup.")
+        elif w == "restoretest" and ja("Restore-Test jetzt starten? Sichert den neuesten Snapshot komplett zurück (dauert)."):
+            ausfuehren(["systemctl", "start", "--no-block", "privatius-restoretest.service"], "Gestartet. Log: Logs → Backup.")
+        elif w == "timer":
+            zeigen(["systemctl", "list-timers", "privatius-backup*", "privatius-restoretest*", "--no-pager"], ende=False)
+
+
+def bereich_firewall():
+    E = f"{SBIN}/privatius-egress"
+    while True:
+        w = menu("Firewall, Egress, CrowdSec", [
+            ("egress", "Egress Hermes: Status"), ("offen", "Egress Hermes befristet ganz freigeben"),
+            ("zu", "Egress-Freigabe sofort beenden"), ("refresh", "Egress-Listen neu auflösen"),
+            ("alarm", "Egress Alarm/Telefon: Status"), ("tabellen", "nft-Tabellen anzeigen"),
+            ("cs", "CrowdSec: Übersicht (Sperren, Erkennungen)"), ("entsperren", "CrowdSec: IP entsperren"),
+            ("allow", "CrowdSec: IP dauerhaft freistellen"), ("csmetrics", "CrowdSec: Metriken")])
+        if w is None:
+            return
+        if w == "egress":
+            zeigen([E, "status"], ende=False)
+        elif w == "offen":
+            m = frage("Wie viele Minuten (z. B. für Image-Builds/Updates)?", "30")
+            if m and m.isdigit() and ja(f"Hermes {m} Min ohne Egress-Filter? Nur für Builds/Updates!"):
+                ausfuehren([E, "open", m])
+        elif w == "zu":
+            ausfuehren([E, "close"])
+        elif w == "refresh":
+            ausfuehren([E, "refresh"], warten=False)
+            ausfuehren([f"{SBIN}/privatius-alarm-egress", "refresh"])
+        elif w == "alarm":
+            zeigen([f"{SBIN}/privatius-alarm-egress", "status"], ende=False)
+        elif w == "tabellen":
+            zeigen(["nft", "list", "tables"], ende=False)
+        elif w == "cs":
+            zeigen([["cscli", "decisions", "list"], ["cscli", "alerts", "list", "-l", "30"],
+                    ["cscli", "allowlists", "inspect", "privatius"]], ende=False)
+        elif w == "entsperren":
+            ip = frage("IP-Adresse entsperren:")
+            if ip and re.fullmatch(r"[0-9a-fA-F:.]{3,45}", ip):
+                ausfuehren(["cscli", "decisions", "delete", "-i", ip])
+        elif w == "allow":
+            ip = frage("IP oder Netz (CIDR) dauerhaft freistellen:")
+            grund = frage("Grund:", "privatius")
+            if ip and grund and re.fullmatch(r"[0-9a-fA-F:./]{3,49}", ip) and ja(f"{ip} nie mehr sperren?"):
+                ausfuehren(["cscli", "allowlists", "add", "privatius", ip, "-d", grund])
+        elif w == "csmetrics":
+            zeigen(["cscli", "metrics"], ende=False)
+
+
+# ---------------------------------------------------------------- 1.1: Images (Stack)
+HEALTH_JSON = "/etc/privatius/health.json"
+WEB_JSON = "/opt/privatius/web-gateway/web-gateway.json"
+WARTUNG = "/var/lib/privatius-health/wartung_bis"
+
+
+def als(user, cmd):
+    uid = UIDS[user]
+    return ["runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+            f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"] + cmd
+
+
+def image_units(img):
+    """-> [(user, unit)] der Quadlets mit Image=<img>."""
+    import glob
+    import pwd
+    out = []
+    for f in glob.glob("/etc/containers/systemd/users/*/*.container") + glob.glob("/home/*/.config/containers/systemd/*.container"):
+        try:
+            if not any(re.fullmatch(r"\s*Image\s*=\s*" + re.escape(img) + r"\s*", l) for l in open(f)):
+                continue
+            uid = int(f.split("/")[5]) if f.startswith("/etc/") else os.stat(f).st_uid
+            out.append((pwd.getpwuid(uid).pw_name, os.path.basename(f)[:-len(".container")] + ".service"))
+        except (OSError, KeyError, ValueError):
+            pass
+    return out
+
+
+def bereich_images():
+    while True:
+        w = menu("Container-Images aus Docker Hub (Hermes bleibt auf latest)", [
+            ("pruefen", "Prüfen, ob neuere Images da sind"), ("aktualisieren", "Ein Image aktualisieren (mit Rückweg)"),
+            ("zurueck", "Vorheriges Image wiederherstellen")])
+        if w is None:
+            return
+        if w == "pruefen":
+            zeigen([f"{SBIN}/privatius-health", "images"], ende=False)
+            continue
+        try:
+            st = json.load(open("/var/lib/privatius-health/state.json"))
+            imgs = [x[0] for x in (st.get("images") or {}).get("liste", [])]
+        except (OSError, ValueError):
+            imgs = []
+        if not imgs:
+            info("Noch keine Prüfung gelaufen — erst „Prüfen“.")
+            continue
+        img = menu("Welches Image?", [(i, "") for i in imgs])
+        if not img:
+            continue
+        units = image_units(img)
+        if not units:
+            info(f"Keine Unit nutzt {img}.")
+            continue
+        vorher = img.rsplit(":", 1)[0] + ":privatius-vorher"
+        txt = ", ".join(f"{u}/{n}" for u, n in units)
+        if w == "aktualisieren":
+            if not ja(f"{img} neu laden und {txt} neu starten?\n\nDas bisherige Image bleibt als {vorher} "
+                      "erhalten (Rückweg über „Vorheriges Image“)."):
+                continue
+            clear()
+            for user in sorted({u for u, _ in units}):
+                if user == "hermes":
+                    subprocess.run([f"{SBIN}/privatius-egress", "open", "15"])
+                subprocess.run(als(user, ["podman", "tag", img, vorher]))
+                rc = subprocess.run(als(user, ["podman", "pull", img])).returncode
+                if user == "hermes":
+                    subprocess.run([f"{SBIN}/privatius-egress", "close"])
+                if rc != 0:
+                    print(f"\nFEHLER beim Laden für {user} — nichts neu gestartet.")
+                    pause()
+                    break
+                for u, n in units:
+                    if u == user:
+                        print(f"Neustart {u}/{n} …")
+                        subprocess.run(als(u, ["systemctl", "--user", "restart", n]))
+                        subprocess.run(als(u, ["systemctl", "--user", "--no-pager", "-n", "5", "status", n]))
+            else:
+                print("\nFertig. Prüfen: Überwachung → Prüfung jetzt; bei Problemen „Vorheriges Image“.")
+                pause()
+        elif w == "zurueck":
+            if not ja(f"{vorher} wieder als {img} verwenden und {txt} neu starten?"):
+                continue
+            clear()
+            for user in sorted({u for u, _ in units}):
+                if subprocess.run(als(user, ["podman", "tag", vorher, img])).returncode != 0:
+                    print(f"Kein {vorher} bei {user}.")
+                    continue
+                for u, n in units:
+                    if u == user:
+                        subprocess.run(als(u, ["systemctl", "--user", "restart", n]))
+            pause()
+
+
+# ---------------------------------------------------------------- 1.1: Wartung
+def json_laden(pfad):
+    try:
+        with open(pfad, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def json_speichern(pfad, d):
+    if os.path.exists(pfad):
+        shutil.copy2(pfad, pfad + ".vorher")
+    tmp = pfad + ".neu"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    st = os.stat(pfad) if os.path.exists(pfad) else None
+    os.replace(tmp, pfad)
+    if st:
+        os.chown(pfad, st.st_uid, st.st_gid)
+        os.chmod(pfad, st.st_mode & 0o7777)
+    subprocess.run(["restorecon", "-F", pfad], stderr=subprocess.DEVNULL)
+
+
+def wartung_status():
+    try:
+        t = float(open(WARTUNG).read())
+        return dt.datetime.fromtimestamp(t).strftime("%d.%m. %H:%M") if t > dt.datetime.now().timestamp() else None
+    except (OSError, ValueError):
+        return None
+
+
+def bereich_wartung():
+    H = f"{SBIN}/privatius-health"
+    while True:
+        c = json_laden(HEALTH_JSON)
+        an = (c.get("auto_neustart") or {})
+        w = menu("Wartung von privatius-aicore", [
+            ("ruhe", f"Wartungsmodus (nur Alarme): {('bis ' + wartung_status()) if wartung_status() else 'aus'}"),
+            ("updates", "Updates anzeigen / einspielen"),
+            ("neustart", "Server jetzt neu starten"),
+            ("auto", f"Geplanter Neustart nach Updates: {'an, ' + ','.join(an.get('tage') or []) + ' 04:30' if an.get('aktiv') else 'aus'}"),
+            ("ablauf", "Abläufe (Schlüssel, Zertifikate, eigene Einträge)"),
+            ("ablauf+", "Eigenen Ablauf eintragen (Token, Domain …)"),
+            ("web", f"Erreichbarkeit prüfen: {len(c.get('erreichbar') or [])} Adressen"),
+            ("netbird", f"Wichtige NetBird-Geräte: {', '.join(c.get('netbird_wichtig') or []) or 'keine'}"),
+            ("fehler", "Fehler im Journal (24 h, zusammengefasst)"),
+            ("abgleich", "Abgleich Server ↔ GitHub"),
+            ("warnungen", "Amtliche Warnungen: Landkreis (ARS)")])
+        if w is None:
+            return
+        if w == "ruhe":
+            d = frage("Wartungsmodus für wie viele Minuten? (0 = beenden; höchstens 1440)\n"
+                      "Währenddessen kommen nur Alarme, danach eine Zusammenfassung.", "60")
+            if d is not None and d.isdigit() and int(d) <= 1440:
+                if int(d) == 0:
+                    if os.path.exists(WARTUNG):
+                        os.unlink(WARTUNG)
+                else:
+                    with open(WARTUNG, "w") as f:
+                        f.write(str(dt.datetime.now().timestamp() + int(d) * 60))
+        elif w == "updates":
+            zeigen([["dnf", "-q", "check-update"], ["dnf", "-q", "needs-restarting", "-r"]], ende=False,
+                   titel="Ausstehende Updates (Sicherheitsupdates spielt dnf-automatic täglich selbst ein)")
+            if ja("Jetzt ALLE Updates einspielen (dnf upgrade, mit Rückfrage von dnf)?"):
+                ausfuehren(["dnf", "upgrade"])
+        elif w == "neustart":
+            if ja("privatius-aicore in 1 Minute neu starten?\nHermes, Signal, Alarm-Anruf und Telefon sind ~2 Min weg."):
+                with open("/var/lib/privatius-health/neustart-geplant", "w") as f:
+                    f.write(str(dt.datetime.now().timestamp()))
+                ausfuehren(["shutdown", "-r", "+1", "privatius: Neustart aus dem Menü"])
+        elif w == "auto":
+            tage = auswahl("An welchen Tagen um 04:30 neu starten, WENN Updates es brauchen?\n(nicht bei offenem "
+                           "GroupAlarm-Alarm oder Wartungsmodus; keine Tage = aus)",
+                           [(t, "", t in (an.get("tage") or [])) for t in ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]])
+            if tage is not None:
+                c["auto_neustart"] = {"aktiv": bool(tage), "tage": tage or ["So"]}
+                json_speichern(HEALTH_JSON, c)
+                subprocess.run(["systemctl", "enable", "--now", "privatius-neustart.timer"], stderr=subprocess.DEVNULL)
+        elif w == "ablauf":
+            zeigen([H, "ablauf"], ende=False)
+        elif w == "ablauf+":
+            n = frage("Was läuft ab? (z. B. GroupAlarm-Token, Domain example.org)")
+            d = frage("Datum (JJJJ-MM-TT)") if n else None
+            if n and d and re.fullmatch(r"\d{4}-\d\d-\d\d", d):
+                c.setdefault("ablauf", []).append({"name": n[:60], "datum": d})
+                json_speichern(HEALTH_JSON, c)
+                st = "/var/lib/privatius-health/state.json"
+                try:
+                    s = json.load(open(st)); s.pop("ablauf_cache", None); json.dump(s, open(st, "w"))
+                except (OSError, ValueError):
+                    pass
+        elif w == "web":
+            liste = c.get("erreichbar") or []
+            t = menu("Adressen, die erreichbar sein sollen (Prüfung alle 5 Min., Zertifikat inklusive)",
+                     [("neu", "Adresse hinzufügen")] + [(str(i), f"{e.get('name')}: {e.get('url')}") for i, e in enumerate(liste)])
+            if t == "neu":
+                u = frage("URL (https://…)")
+                n = frage("Name", (u or "").split("/")[2] if u and u.count("/") >= 2 else "") if u else None
+                if u and n and u.startswith(("https://", "http://")):
+                    liste.append({"name": n[:40], "url": u, "max_ms": 3000})
+            elif t is not None and ja(f"{liste[int(t)]['name']} entfernen?"):
+                liste.pop(int(t))
+            c["erreichbar"] = liste
+            json_speichern(HEALTH_JSON, c)
+        elif w == "netbird":
+            try:
+                peers = [p["fqdn"].split(".")[0] for p in json.loads(subprocess.run(
+                    ["netbird", "status", "--json"], capture_output=True, text=True).stdout)["peers"]["details"]]
+            except (ValueError, KeyError):
+                peers = []
+            sel = auswahl("Welche Geräte sollen erreichbar sein? (Meldung nach "
+                          f"{c.get('netbird_max_min', 30)} Min. ohne Antwort; Laptop/Handy besser nicht)",
+                          [(p, "", p in (c.get("netbird_wichtig") or [])) for p in peers])
+            if sel is not None:
+                c["netbird_wichtig"] = sel
+                json_speichern(HEALTH_JSON, c)
+        elif w == "fehler":
+            zeigen([H, "fehler"], ende=False)
+        elif w == "abgleich":
+            zeigen([H, "abgleich"], ende=False)
+        elif w == "warnungen":
+            wc = json_laden(WEB_JSON)
+            alt = (wc.get("warnungen") or {}).get("ars", "")
+            a = frage("Amtlicher Regionalschlüssel des Landkreises, 12 Ziffern (Kreis: 5 Ziffern + 0000000).\n"
+                      "Leer = aus. Liste: https://www.xrepository.de (Regionalschlüssel)", alt)
+            if a is not None and re.fullmatch(r"(\d{12})?", a):
+                wc.setdefault("warnungen", {})["ars"] = a
+                json_speichern(WEB_JSON, wc)
+                subprocess.run(als("webgw", ["systemctl", "--user", "restart", "web-gateway.service"]))
+                info("Gespeichert, web-gateway neu gestartet." + (" Neue Warnungen kommen per Signal." if a else ""))
+
+
+PENTEST = f"{SBIN}/privatius-pentest"
+
+
+def pentest_json(req):
+    import socket as _s
+    try:
+        c = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM); c.settimeout(20)
+        c.connect("/srv/hermes-stack/run/pentest/pentest.sock")
+        c.sendall(json.dumps(req).encode() + b"\n")
+        d = json.loads(c.makefile().readline() or "{}"); c.close(); return d
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}"}
+
+
+def bereich_pentest():
+    while True:
+        r = pentest_json({"op": "ziele"})
+        ziele = r.get("ziele") or [] if r.get("ok") else []
+        zeilen = [(z["name"], f"{z['ip']}  {', '.join(z.get('arten') or [])}") for z in ziele]
+        w = menu("Pentest (autorisierte Scans EIGENER Ziele)\n"
+                 "Fremde Systeme ohne Erlaubnis zu scannen ist strafbar.",
+                 [("neu", "Ziel eintragen (Name + IP)"), ("scan", "Scan anfragen (Code kommt per Signal)"),
+                  ("bericht", "Letzten Bericht ansehen"), ("ports", "Feste TLS-Ports eines Ziels setzen"),
+                  ("entfernen", "Ziel entfernen"), ("status", "Status / läuft gerade ein Scan?")]
+                 + ([("--", "— eingetragen —")] + zeilen if zeilen else [("--", "— keine Ziele —")]))
+        if w is None:
+            return
+        if w in ("--",):
+            continue
+        if w == "neu":
+            n = frage("Name des Ziels (a-z, 0-9, -), z. B. webserver")
+            ip = frage("IP-Adresse des Ziels (Hostnamen vorher auflösen)") if n else None
+            if n and ip:
+                arten = auswahl("Welche Prüfungen erlauben?", [("ports", "Portscan (nmap)", True),
+                                                               ("tls", "TLS-Konfiguration (testssl)", True)])
+                if arten is not None:
+                    ausfuehren([PENTEST, "neu", n, ip] + arten)
+        elif w == "scan":
+            if not ziele:
+                info("Erst ein Ziel eintragen."); continue
+            n = menu("Welches Ziel?", [(z["name"], z["ip"]) for z in ziele])
+            if not n:
+                continue
+            art = menu("Welche Prüfung?", [("ports", "Portscan (nmap TCP-Connect)"),
+                                           ("tls", "TLS-Konfiguration (testssl.sh)")])
+            if art and ja(f"Scan {art} auf {n} anfragen?\n\nDu bekommst einen Code per Signal und bestätigst "
+                          "dort mit /pentestok <code>. Das Ergebnis kommt ebenfalls per Signal.", False):
+                d = pentest_json({"op": "start", "ziel": n, "art": art})
+                info(d.get("hinweis") if d.get("ok") else "Fehler: " + str(d.get("error")))
+        elif w == "bericht":
+            if not ziele:
+                info("Noch keine Ziele."); continue
+            n = menu("Welches Ziel?", [(z["name"], z["ip"]) for z in ziele])
+            art = menu("Welche Prüfung?", [("ports", "Portscan"), ("tls", "TLS")]) if n else None
+            if art:
+                d = pentest_json({"op": "bericht", "ziel": n, "art": art})
+                lesen(json.dumps(d.get("bericht", d), ensure_ascii=False, indent=2))
+        elif w == "ports":
+            n = menu("Welches Ziel?", [(z["name"], z["ip"]) for z in ziele]) if ziele else None
+            if n:
+                pr = frage("TLS-Ports (durch Leerzeichen getrennt, leer = aus dem Portscan)")
+                if pr is not None:
+                    ausfuehren([PENTEST, "ports", n] + pr.split())
+        elif w == "entfernen":
+            n = menu("Welches Ziel entfernen?", [(z["name"], z["ip"]) for z in ziele]) if ziele else None
+            if n and ja(f"Ziel {n} entfernen? (auch aus der Firewall-Freigabe)"):
+                ausfuehren([PENTEST, "entfernen", n])
+        elif w == "status":
+            zeigen([PENTEST, "status"], ende=False)
+
+
+def bereich_health():
+    H = f"{SBIN}/privatius-health"
+    while True:
+        w = menu("Überwachung + Berichte", [
+            ("test", "Prüfung jetzt (zeigt nur an, schickt nichts)"), ("bericht", "Tagesbericht jetzt per Signal"),
+            ("woche", "Wochenbericht jetzt per Signal"), ("timer", "Zeitpläne"),
+            ("notaus", "Notaus/Ruhemodus: Zustand")])
+        if w is None:
+            return
+        if w == "test":
+            zeigen([H, "test"], ende=False)
+        elif w in ("bericht", "woche") and ja(f"{'Tages' if w == 'bericht' else 'Wochen'}bericht jetzt per Signal schicken?", False):
+            ausfuehren([H, w])
+        elif w == "timer":
+            zeigen(["systemctl", "list-timers", "privatius*", "--no-pager"], ende=False)
+        elif w == "notaus":
+            info(f"Notaus (llmproxy gesperrt): {'AKTIV' if os.path.exists(KILLSWITCH) else 'aus'}\n"
+                 f"Ruhemodus: {'AKTIV' if os.path.exists(RUHE) else 'aus'}\n\n"
+                 "Aufheben nur über Signal: /weiter (mit Code).")
+
+
+def main():
+    if os.geteuid() != 0:
+        print("Bitte als root: sudo privatius"); return 1
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__); return 0
+    if not shutil.which("whiptail"):
+        print("whiptail fehlt (dnf install newt)"); return 1
+    os.environ.setdefault("NEWT_COLORS", "root=,black window=,black border=white,black textbox=white,black "
+                                         "button=black,cyan actbutton=black,cyan compactbutton=white,black "
+                                         "title=cyan,black roottext=cyan,black entry=white,black listbox=white,black "
+                                         "actlistbox=black,cyan sellistbox=black,cyan actsellistbox=black,cyan checkbox=white,black")
+    bereiche = [("uebersicht", "Übersicht: alles auf einen Blick", uebersicht),
+                ("stack", "Container-Stack: Status, Neustart", bereich_stack),
+                ("logs", "Logs aller Dienste", bereich_logs),
+                ("server", "Server (ext-gateway SSH): anbinden, Lage, Container, SMART", bereich_server),
+                ("truenas", "TrueNAS: letzte Prüfung", bereich_truenas),
+                ("alarm", "GroupAlarm + Alarm-Anruf", bereich_alarm),
+                ("telefon", "Hermes am Telefon", bereich_telefon),
+                ("backup", "Backup", bereich_backup),
+                ("firewall", "Firewall, Egress, CrowdSec", bereich_firewall),
+                ("wartung", "Wartung: Updates, Neustart, Abläufe, Erreichbarkeit, Warnungen", bereich_wartung),
+                ("pentest", "Pentest: eigene Ziele scannen (nmap, TLS)", bereich_pentest),
+                ("health", "Überwachung, Berichte, Notaus", bereich_health)]
+    try:
+        while True:
+            w = menu("Was möchtest du tun?", [(t, d) for t, d, _ in bereiche] + [("ende", "Beenden")])
+            if w in (None, "ende"):
+                break
+            dict((t, f) for t, _, f in bereiche)[w]()
+    except KeyboardInterrupt:
+        pass
+    clear()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

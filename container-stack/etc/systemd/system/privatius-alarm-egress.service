@@ -1,0 +1,14 @@
+[Unit]
+Description=privatius: Egress-Regeln fuer groupalarm-gateway (galarm) Asterisk/telefon (telefon) und sprachbruecke (voicebr)
+After=firewalld.service network-online.target
+Wants=network-online.target
+Before=user@987.service user@986.service user@985.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/privatius-alarm-egress load
+ExecReload=/usr/local/sbin/privatius-alarm-egress refresh
+
+[Install]
+WantedBy=multi-user.target

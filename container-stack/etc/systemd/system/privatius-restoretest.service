@@ -1,0 +1,26 @@
+[Unit]
+Description=privatius: Ruecksicherungstest (neuester Snapshot komplett, pruefen, danach loeschen)
+After=network-online.target netbird.service privatius-backup-egress.service privatius-backup.service
+Wants=network-online.target
+ConditionPathExists=/etc/privatius/backup/repo-url
+
+[Service]
+Type=oneshot
+User=pbackup
+Group=pbackup
+ExecStart=/usr/local/sbin/privatius-backup restoretest
+ExecStopPost=+/usr/local/sbin/privatius-backup restoretest-finish
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/cache/privatius-backup /var/lib/privatius-backup
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

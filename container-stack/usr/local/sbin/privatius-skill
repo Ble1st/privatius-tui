@@ -1,0 +1,287 @@
+#!/usr/bin/python3 -I
+"""privatius-skill 1.0.0 — Skill-Vorschläge von Hermes, Übernahme nur mit Code des Besitzers.
+
+Skills sind im Hermes-Container nur lesbar (Sicherheitsreview 14.12.). Hermes schlägt mit dem Werkzeug
+skill_vorschlagen einen Skill vor -> Anfrage in /srv/hermes-stack/run/skill (Path-Unit) -> root prüft und
+schickt dem Besitzer den Inhalt + Code per Signal -> /skillok <code> übernimmt ihn nach
+skills/privat/<name>/SKILL.md, /skillnein <code> verwirft. Hermes kennt den Code nicht.
+
+Root-Befehle: privatius-skill liste | zeigen <name> | entfernen <name> | neu-senden <name>
+"""
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+VERSION = "1.0.1"   # 1.0.1: Code an den Anfang (signal-broker kürzt auf 2000 Zeichen), "neu-senden"
+SPOOL = "/srv/hermes-stack/run/skill"
+STATE = "/var/lib/privatius-skill"
+OFFEN = STATE + "/offen.json"
+ARCHIV = STATE + "/archiv"
+MELDUNG = STATE + "/meldung"
+SKILLS = "/srv/hermes-stack/data/hermes/skills"
+ZIEL = SKILLS + "/privat"
+UID = 109999
+TTL = 24 * 3600
+MAX_OFFEN = 5
+FEHL_MAX, FEHL_FENSTER, SPERRE = 5, 600, 180
+ALPHA = "abcdefghjkmnpqrstuvwxyz23456789"
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+def h(code):
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def laden():
+    try:
+        return json.load(open(OFFEN))
+    except (OSError, ValueError):
+        return {"offen": {}, "fehl": [], "sperre_bis": 0}
+
+
+def speichern(st):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    tmp = OFFEN + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, OFFEN)
+
+
+def melden(text, level="info"):
+    os.makedirs(MELDUNG, mode=0o700, exist_ok=True)
+    p = os.path.join(MELDUNG, f"m.{int(time.time() * 1000)}.{secrets.token_hex(3)}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"text": text, "level": level}, f, ensure_ascii=False)
+
+
+def lies_sicher(pfad, maxlen):
+    """Kein Symlink, kein FIFO (Spool ist für den Agenten beschreibbar)."""
+    fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("keine normale Datei")
+        return os.read(fd, maxlen)
+    finally:
+        os.close(fd)
+
+
+def antwort(req, d):
+    try:
+        os.unlink(req + ".res")
+    except FileNotFoundError:
+        pass
+    fd = os.open(req + ".res", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+
+
+def sauber(t, n, mehrzeilig):
+    t = str(t or "")
+    t = re.sub(r"[\x00-\x08\x0b-\x1f\x7f‪-‮⁦-⁩]", "", t)   # Steuer-/Richtungszeichen
+    if not mehrzeilig:
+        t = " ".join(t.split())
+    return t.strip()[:n]
+
+
+def skill_text(name, beschreibung, anleitung):
+    # Frontmatter baut root selbst: der Vorschlag kann keine eigenen Felder (Werkzeuge, Plattformen …) setzen
+    return (f"---\nname: {name}\ndescription: {json.dumps(beschreibung, ensure_ascii=False)}\n"
+            f"metadata:\n  privatius:\n    quelle: hermes-vorschlag\n    freigegeben: {time.strftime('%Y-%m-%d %H:%M')}\n"
+            f"---\n\n{anleitung}\n")
+
+
+def vorschlag(d, st, jetzt):
+    name = sauber(d.get("name"), 60, False).lower()
+    beschr = sauber(d.get("beschreibung"), 300, False)
+    anl = sauber(d.get("anleitung"), 20000, True)
+    if not NAME_RE.match(name):
+        return {"ok": False, "error": "name: 2–49 Zeichen, nur a-z, 0-9 und Bindestrich, z. B. wochenplan-erstellen"}
+    if len(beschr) < 10:
+        return {"ok": False, "error": "beschreibung zu kurz (ein Satz: wann der Skill gebraucht wird)"}
+    if len(anl) < 50:
+        return {"ok": False, "error": "anleitung zu kurz (mindestens 50 Zeichen Markdown)"}
+    st["offen"] = {k: v for k, v in st["offen"].items() if jetzt - v["ts"] < TTL and v["name"] != name}
+    if len(st["offen"]) >= MAX_OFFEN:
+        return {"ok": False, "error": f"schon {MAX_OFFEN} Vorschläge offen — erst bestätigen oder verwerfen lassen"}
+    ersetzt = os.path.exists(os.path.join(ZIEL, name, "SKILL.md"))
+    st["offen"][None] = {"name": name, "beschreibung": beschr, "anleitung": anl, "ts": jetzt}
+    senden(st, name, ersetzt)
+    log(f"Vorschlag {name} ({len(anl)} Zeichen)")
+    return {"ok": True, "status": "wartet",
+            "hinweis": "Der Besitzer hat den Vorschlag mit einem Code per Signal bekommen. Übernommen wird er erst "
+                       "nach /skillok <code>. Den Code kennst du nicht und brauchst ihn nicht."}
+
+
+def neuer_code():
+    return "".join(secrets.choice(ALPHA) for _ in range(4)) + "-" + "".join(secrets.choice(ALPHA) for _ in range(4))
+
+
+def senden(st, name, ersetzt=False):
+    """Vorschlag (unter Schlüssel None oder altem Code) mit NEUEM Code an den Besitzer. Code steht oben:
+    der signal-broker kürzt Nachrichten auf max_len 2000 Zeichen."""
+    alt = [k for k, v in st["offen"].items() if v["name"] == name]
+    v = st["offen"].pop(alt[-1])
+    for k in alt[:-1]:
+        st["offen"].pop(k, None)
+    code = neuer_code()
+    st["offen"][h(code)] = v
+    speichern(st)
+    anl = v["anleitung"]
+    vorschau = anl if len(anl) <= 1100 else anl[:1100] + "\n…"
+    melden(f"🧩 Skill-Vorschlag von Hermes: {name}" + (" (ersetzt den bisherigen)" if ersetzt else " (neu)") +
+           f"\nÜbernehmen: /skillok {code}\nVerwerfen: /skillnein {code}\n(24 h gültig; nicht angefordert oder "
+           f"merkwürdig → verwerfen)\nWann: {v['beschreibung']}\n— Inhalt ({len(anl)} Zeichen"
+           + (", vollständig: sudo privatius-skill zeigen " + name if len(anl) > 1100 else "") +
+           f") —\n{vorschau}", "info")
+
+
+def installieren(v):
+    os.makedirs(ARCHIV, mode=0o700, exist_ok=True)
+    zdir = os.path.join(ZIEL, v["name"])
+    if not os.path.isdir(ZIEL):
+        os.makedirs(ZIEL, mode=0o755)
+        os.chown(ZIEL, UID, UID)
+    if os.path.lexists(zdir):
+        if os.path.islink(zdir) or not os.path.isdir(zdir):
+            os.unlink(zdir)
+        else:
+            shutil.move(zdir, os.path.join(ARCHIV, f"{v['name']}.{int(time.time())}"))
+    os.makedirs(zdir, mode=0o755)
+    p = os.path.join(zdir, "SKILL.md")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(skill_text(v["name"], v["beschreibung"], v["anleitung"]))
+    for x in (zdir, p):
+        os.chown(x, UID, UID)
+    subprocess.run(["chcon", "-R", "-t", "container_file_t", "-l", "s0", ZIEL], check=False)
+
+
+def bestaetigen(d, st, jetzt, ja):
+    if st.get("sperre_bis", 0) > jetzt:
+        return {"ok": False, "error": f"zu viele falsche Codes — noch {int(st['sperre_bis'] - jetzt) // 60 + 1} Min gesperrt"}
+    code = "".join(c for c in str(d.get("code") or "").lower() if c in ALPHA or c == "-")
+    if len(code) == 8:
+        code = code[:4] + "-" + code[4:]
+    v = st["offen"].get(h(code)) if code else None
+    if v and jetzt - v["ts"] >= TTL:
+        st["offen"].pop(h(code), None)
+        v = None
+    if not v:
+        st["fehl"] = [t for t in st.get("fehl", []) if jetzt - t < FEHL_FENSTER] + [jetzt]
+        if len(st["fehl"]) >= FEHL_MAX:
+            st["sperre_bis"], st["fehl"] = jetzt + SPERRE, []
+            melden("⚠️ 5 falsche Skill-Codes in 10 Min — 3 Min gesperrt. Warst du das nicht, prüfe Hermes.", "alarm")
+        speichern(st)
+        return {"ok": False, "error": "Code unbekannt oder abgelaufen"}
+    st["offen"].pop(h(code), None)
+    speichern(st)
+    if not ja:
+        log(f"verworfen: {v['name']}")
+        return {"ok": True, "text": f"Skill-Vorschlag {v['name']} verworfen."}
+    installieren(v)
+    log(f"übernommen: {v['name']}")
+    return {"ok": True, "text": f"Skill {v['name']} übernommen (skills/privat/{v['name']}). "
+                                "Hermes nutzt ihn ab der nächsten Sitzung (/new)."}
+
+
+def anfragen():
+    jetzt = time.time()
+    st = laden()
+    for name in sorted(os.listdir(SPOOL)):
+        req = os.path.join(SPOOL, name)
+        if not name.endswith(".req") or name.startswith("."):
+            if name.endswith(".res"):
+                try:
+                    if jetzt - os.lstat(req).st_mtime > 120:
+                        os.unlink(req)
+                except FileNotFoundError:
+                    pass
+            continue
+        try:
+            roh = lies_sicher(req, 64 * 1024)
+        except (ValueError, OSError):
+            try:
+                os.unlink(req)
+            except OSError:
+                pass
+            continue
+        if not roh and jetzt - os.lstat(req).st_mtime < 5:
+            continue
+        os.unlink(req)
+        try:
+            d = json.loads(roh.decode("utf-8"))
+            op = d.get("op")
+            if op == "vorschlag":
+                r = vorschlag(d, st, jetzt)
+            elif op in ("ok", "nein"):
+                r = bestaetigen(d, st, jetzt, op == "ok")
+            elif op == "liste":
+                r = {"ok": True, "privat": sorted(os.listdir(ZIEL)) if os.path.isdir(ZIEL) else [],
+                     "offen": sorted(v["name"] for v in st["offen"].values() if jetzt - v["ts"] < TTL)}
+            else:
+                r = {"ok": False, "error": "unbekannte Anfrage"}
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "error": f"Fehler: {type(e).__name__}"}
+            log(f"Fehler {type(e).__name__}: {e}")
+        antwort(req, r)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        # Path-Unit: kurz nachlaufen, damit Anfragen während eines Durchgangs nicht verloren gehen
+        ende = time.time() + 8
+        time.sleep(0.3)
+        while True:
+            anfragen()
+            if time.time() > ende or not any(n.endswith(".req") and not n.startswith(".") for n in os.listdir(SPOOL)):
+                time.sleep(0.5)
+                if time.time() > ende or not any(n.endswith(".req") and not n.startswith(".") for n in os.listdir(SPOOL)):
+                    return 0
+    if a[0] == "liste":
+        st = laden()
+        print("übernommen:", ", ".join(sorted(os.listdir(ZIEL))) if os.path.isdir(ZIEL) else "-")
+        for v in st["offen"].values():
+            print(f"offen: {v['name']} ({time.strftime('%d.%m. %H:%M', time.localtime(v['ts']))}) — {v['beschreibung']}")
+    elif a[0] == "zeigen" and len(a) > 1:
+        for v in laden()["offen"].values():
+            if v["name"] == a[1]:
+                print(skill_text(v["name"], v["beschreibung"], v["anleitung"]))
+                return 0
+        p = os.path.join(ZIEL, a[1], "SKILL.md")
+        print(open(p).read() if os.path.isfile(p) else "nicht gefunden")
+    elif a[0] == "neu-senden" and len(a) > 1:
+        st = laden()
+        if not any(v["name"] == a[1] and time.time() - v["ts"] < TTL for v in st["offen"].values()):
+            print("kein offener Vorschlag mit diesem Namen")
+            return 1
+        senden(st, a[1], os.path.exists(os.path.join(ZIEL, a[1], "SKILL.md")))
+        print("neuer Code per Signal verschickt (alter Code ungültig)")
+    elif a[0] == "entfernen" and len(a) > 1 and NAME_RE.match(a[1]):
+        z = os.path.join(ZIEL, a[1])
+        if os.path.isdir(z) and not os.path.islink(z):
+            os.makedirs(ARCHIV, mode=0o700, exist_ok=True)
+            shutil.move(z, os.path.join(ARCHIV, f"{a[1]}.{int(time.time())}"))
+            print("entfernt (im Archiv):", a[1])
+        else:
+            print("nicht gefunden")
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

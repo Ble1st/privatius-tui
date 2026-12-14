@@ -1,0 +1,185 @@
+#!/usr/bin/python3 -I
+"""privatius-cronwacht 1.0.0 — Wache über Hermes' Zeitpläne (cron/jobs.json).
+
+cron/jobs.json liegt im beschreibbaren Datenordner des Agenten (Hermes schreibt dort auch Laufzeitdaten). Der Guard
+prüft nur Änderungen über das Werkzeug cronjob. Diese Wache (Path-Unit, root) prüft JEDE Änderung der Datei mit
+denselben Regeln wie der Guard:
+  - gesperrte Felder (script, no_agent, monitor*, workdir, model, provider, base_url, skills, skill, context_from, origin)
+  - enabled_toolsets muss gesetzt sein und nur erlaubte Cron-Toolsets enthalten
+  - deliver/failure_deliver nur signal / local
+Verstoß -> Job wird angehalten (enabled=false, state=paused) und der Besitzer bekommt einen Alarm.
+Neue oder geänderte Job-Definitionen (Name, Auftrag, Zeitplan, Toolsets, Ziel) -> Info an den Besitzer.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import sys
+import time
+
+VERSION = "1.0.0"
+CRON = "/srv/hermes-stack/data/hermes/cron"
+JOBS = CRON + "/jobs.json"
+LOCK = CRON + "/.jobs.lock"
+STATE = "/var/lib/privatius-cronwacht"
+MELDUNG = STATE_MELDUNG = "/var/lib/privatius-cronwacht/meldung"
+UID = 109999
+# wie privatius-guard (CRON_FORBIDDEN_FIELDS, CRON_TOOLSETS, _deliver_ok)
+VERBOTEN = ("script", "monitor", "monitor_script", "monitor_url", "no_agent", "workdir", "model", "provider",
+            "base_url", "skills", "skill", "context_from", "origin")
+TOOLSETS = {"privatius-calendar", "privatius-weather", "privatius-ext"}
+ZIELE = {"signal", "local"}
+DEFINITION = ("name", "prompt", "schedule", "enabled_toolsets", "deliver", "failure_deliver", "timezone") + VERBOTEN
+
+
+def leer(v):
+    return v is None or v is False or v == "" or v == [] or v == {}
+
+
+def melden(text, level):
+    os.makedirs(MELDUNG, mode=0o700, exist_ok=True)
+    p = os.path.join(MELDUNG, f"m.{int(time.time() * 1000)}.{os.urandom(3).hex()}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"text": text, "level": level}, f, ensure_ascii=False)
+
+
+def lies(dfd, name, maxlen=4 << 20):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{name} ist keine normale Datei")
+        return os.read(fd, maxlen)
+    finally:
+        os.close(fd)
+
+
+def schreiben(dfd, name, daten):
+    tmp = f".{name}.cronwacht.{os.getpid()}"
+    try:
+        os.unlink(tmp, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(daten, f, ensure_ascii=False, indent=2)
+        os.fchown(f.fileno(), UID, UID)
+    os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def verstoesse(job):
+    v = [f"Feld '{f}'" for f in VERBOTEN if not leer(job.get(f))]
+    ts = job.get("enabled_toolsets")
+    if not isinstance(ts, list) or not ts:
+        v.append("enabled_toolsets fehlt (dann wären alle Werkzeuge aktiv)")
+    else:
+        bad = sorted(set(map(str, ts)) - TOOLSETS)
+        if bad:
+            v.append("Toolsets " + ", ".join(bad))
+    for f in ("deliver", "failure_deliver"):
+        x = job.get(f)
+        if not (x is None and f == "failure_deliver") and str(x) not in ZIELE:
+            v.append(f"{f}={str(x)[:40]}")
+    return v
+
+
+def fingerprint(job):
+    return hashlib.sha256(json.dumps({k: job.get(k) for k in DEFINITION}, sort_keys=True,
+                                     ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def kurz(job):
+    sch = job.get("schedule_display") or (job.get("schedule") or {}).get("display") or job.get("schedule")
+    return (f"„{str(job.get('name'))[:60]}“ ({sch}, Werkzeuge: {', '.join(map(str, job.get('enabled_toolsets') or [])) or '-'}, "
+            f"an: {job.get('deliver')})\nAuftrag: {' '.join(str(job.get('prompt') or '').split())[:300]}")
+
+
+def main():
+    nur_zeigen = "--nur-zeigen" in sys.argv
+    time.sleep(0.5)                                   # Hermes schreibt ggf. gerade
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    bekannt_p = os.path.join(STATE, "bekannt.json")
+    try:
+        bekannt = json.load(open(bekannt_p))
+    except (OSError, ValueError):
+        bekannt = None                                # erster Lauf: nur merken, nicht melden
+    dfd = os.open(CRON, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lfd = None
+    try:
+        try:
+            lfd = os.open(".jobs.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            if not stat.S_ISREG(os.fstat(lfd).st_mode):
+                os.close(lfd)
+                lfd = None
+            else:
+                ende = time.time() + 10               # gleiche Sperre wie Hermes; nie ewig warten
+                while True:
+                    try:
+                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.time() > ende:
+                            break
+                        time.sleep(0.2)
+        except OSError:
+            lfd = None
+        try:
+            daten = json.loads(lies(dfd, "jobs.json"))
+        except FileNotFoundError:
+            return 0
+        except (ValueError, OSError) as e:
+            melden(f"⚠️ Zeitplan-Wache: cron/jobs.json nicht lesbar ({type(e).__name__}). Bitte prüfen.", "warn")
+            return 1
+        jobs = daten.get("jobs") if isinstance(daten, dict) else None
+        if not isinstance(jobs, list):
+            melden("⚠️ Zeitplan-Wache: cron/jobs.json hat ein unerwartetes Format. Bitte prüfen.", "warn")
+            return 1
+        angehalten, neu, geaendert, fp = [], [], [], {}
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            jid = str(job.get("id"))
+            fp[jid] = fingerprint(job)
+            v = verstoesse(job)
+            if v and (job.get("enabled") is not False or job.get("state") != "paused"):
+                angehalten.append((job, v))
+                if not nur_zeigen:
+                    job["enabled"] = False
+                    job["state"] = "paused"
+                    job["paused_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                    job["paused_reason"] = "privatius-cronwacht: " + "; ".join(v)[:200]
+            if bekannt is not None:
+                if jid not in bekannt:
+                    neu.append(job)
+                elif bekannt[jid] != fp[jid]:
+                    geaendert.append(job)
+        if angehalten and not nur_zeigen:
+            schreiben(dfd, "jobs.json", daten)
+    finally:
+        if lfd is not None:
+            os.close(lfd)
+        os.close(dfd)
+    if nur_zeigen:
+        for job, v in angehalten:
+            print("VERSTOSS", job.get("name"), v)
+        print(f"{len(jobs)} Jobs, {len(angehalten)} Verstöße")
+        return 0
+    with open(bekannt_p + ".tmp", "w") as f:
+        json.dump(fp, f)
+    os.replace(bekannt_p + ".tmp", bekannt_p)
+    for job, v in angehalten:
+        melden(f"🚨 Zeitplan angehalten (Regeln verletzt: {'; '.join(v)[:300]}):\n{kurz(job)}\n"
+               "Angelegt nicht über das geprüfte Werkzeug — möglicher Eingriff. Prüfen: /lage, Zeitpläne in Hermes.", "alarm")
+    weg = sorted(set(bekannt or {}) - set(fp))
+    teile = [f"➕ neu: {kurz(j)}" for j in neu if j not in [a for a, _ in angehalten]] + \
+            [f"✏️ geändert: {kurz(j)}" for j in geaendert if j not in [a for a, _ in angehalten]]
+    if weg:
+        teile.append(f"➖ gelöscht: {len(weg)} Zeitplan/Zeitpläne")
+    if teile:
+        melden("🗓️ Hermes-Zeitpläne geändert:\n" + "\n".join(teile)[:2500], "info")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

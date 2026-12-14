@@ -1,0 +1,11 @@
+[Unit]
+Description=privatius-brain Nachtlauf (Tagebuch, Fakten, Vergessen)
+After=user@993.service
+
+[Service]
+Type=oneshot
+User=hermes
+WorkingDirectory=/tmp
+Environment=XDG_RUNTIME_DIR=/run/user/993
+ExecStart=/usr/bin/podman exec -u 10000 hermes-agent /opt/hermes/.venv/bin/python -I -B /opt/data/plugins/privatius-brain/sleep.py --db /opt/data/memory/brain.db
+TimeoutStartSec=1200

@@ -1,0 +1,12 @@
+# 2026-12-04: CalDAV/CardDAV (Radicale) nur ueber NetBird (wt0, Zone trusted), nicht aus dem Internet
+[Unit]
+Description=privatius DAV ueber NetBird (<AICORE_NETBIRD_IP>:5232 -> Radicale im Pod)
+After=netbird.service
+
+[Socket]
+ListenStream=<AICORE_NETBIRD_IP>:5232
+FreeBind=true
+BindToDevice=wt0
+
+[Install]
+WantedBy=sockets.target

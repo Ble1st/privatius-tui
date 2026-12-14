@@ -1,0 +1,209 @@
+#!/usr/bin/python3 -I
+"""privatius-anruf 1.0 (2026-12-14) — Hermes ruft den Besitzer an. Läuft als root per privatius-anruf.path.
+
+Hermes (Plugin privatius-anruf, uid 10000) legt /srv/hermes-stack/run/anruf/anruf-<rand>.req ab:
+    {"grund": "...", "dringend": false}
+Hier wird geprüft (Notaus/Ruhemodus, Anrufe pro Tag, Mindestabstand, Nachtruhe außer dringend) und dann
+  1. /var/lib/voicebr-anruf/<uuid>.json (Grund) für die sprachbruecke abgelegt,
+  2. ein Asterisk-Call-File (Kanal PJSIP/<ERLAUBT>@sipload, Context hermes-anruf, AS_UUID=<uuid>) in den Spool
+     des telefon-Benutzers gelegt.
+Die Nummer kommt nur aus extensions-erlaubt.conf (dieselbe Nummer, die Hermes anrufen darf); Hermes kann keine
+andere wählen. Antwort als <req>.res (root-eigen). Signal-Vermerk über den Meldeweg der sprachbruecke.
+
+    privatius-anruf            Anfragen abarbeiten (Path-Unit)
+    privatius-anruf status     Zähler, Grenzen
+"""
+import glob
+import stat
+import json
+import os
+import re
+import sys
+import time
+import uuid
+
+REQ_DIR = "/srv/hermes-stack/run/anruf"
+CFG = "/etc/privatius/anruf.json"
+STATE = "/var/lib/privatius-anruf/state.json"
+ERLAUBT = "/etc/privatius/telefon/asterisk/extensions-erlaubt.conf"
+BRUECKE = "/var/lib/voicebr-anruf"          # in der sprachbruecke /run/anruf
+SPOOL = "/var/lib/telefon-spool"            # im Asterisk-Container /var/spool/asterisk
+MELDUNG = "/var/lib/voicebr-meldung/meldung"
+VOICEBR_UID = 985                           # Container-root voicebr
+TELEFON_UID = 986                           # Container-root telefon (Asterisk)
+NOTAUS = ("/srv/hermes-stack/run/killswitch/llmproxy.disabled", "/srv/hermes-stack/run/guard/hermes-ruhemodus")
+DEFAULTS = {"aktiv": True, "max_tag": 3, "max_tag_dringend": 5, "abstand_min": 10, "nacht_von": 22, "nacht_bis": 7,
+            "trunk": "sipload", "wartezeit_s": 40, "versuche": 2, "gueltig_min": 15}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def cfg():
+    c = dict(DEFAULTS)
+    try:
+        c.update(json.load(open(CFG)))
+    except (OSError, ValueError):
+        pass
+    return c
+
+
+def laden():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {"anrufe": []}
+
+
+def speichern(st):
+    os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def nummer():
+    try:
+        for z in open(ERLAUBT):
+            m = re.match(r"\s*ERLAUBT\s*=\s*(\+?[0-9]{6,20})\s*$", z)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def datei(pfad, inhalt, uid, modus=0o600):
+    tmp = pfad + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, modus)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(inhalt)
+    os.chown(tmp, uid, uid)
+    os.replace(tmp, pfad)
+
+
+def melden(text):
+    try:
+        datei(os.path.join(MELDUNG, f"a.{int(time.time() * 1000)}.{os.urandom(3).hex()}"),
+              json.dumps({"text": text, "level": "info"}, ensure_ascii=False), VOICEBR_UID, 0o640)
+    except OSError as e:
+        log(f"Meldung fehlgeschlagen: {e}")
+
+
+def lies_sicher(pfad, maxlen):
+    """Sicherheitsreview 14.12.: kein isfile->open-Wettlauf (FIFO blockiert sonst ewig), keine Symlinks."""
+    fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("keine normale Datei")
+        return os.read(fd, maxlen)
+    finally:
+        os.close(fd)
+
+
+def antwort(req, ok, text):
+    try:
+        os.unlink(req + ".res")                      # nichts Untergeschobenes (FIFO/Link) beschreiben
+    except FileNotFoundError:
+        pass
+    fd = os.open(req + ".res", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"ok": ok, "text": text}, f, ensure_ascii=False)
+
+
+def pruefen(c, st, dringend, jetzt):
+    if not c.get("aktiv"):
+        return "Anrufe sind am Server abgeschaltet (/etc/privatius/anruf.json)."
+    if any(os.path.exists(p) for p in NOTAUS):
+        return "Notaus/Ruhemodus ist aktiv — keine Anrufe."
+    heute = [t for t in st["anrufe"] if time.localtime(t)[:3] == time.localtime(jetzt)[:3]]
+    grenze = c["max_tag_dringend"] if dringend else c["max_tag"]
+    if len(heute) >= grenze:
+        return f"Tagesgrenze erreicht ({len(heute)} Anrufe heute, erlaubt {grenze}" + \
+               ("" if dringend else "; dringend erlaubt mehr") + ")."
+    if st["anrufe"] and jetzt - max(st["anrufe"]) < c["abstand_min"] * 60:
+        return f"Letzter Anruf ist keine {c['abstand_min']} Minuten her."
+    h = time.localtime(jetzt).tm_hour
+    nacht = h >= c["nacht_von"] or h < c["nacht_bis"]
+    if nacht and not dringend:
+        return f"Nachtruhe ({c['nacht_von']}–{c['nacht_bis']} Uhr): nur dringende Anrufe."
+    return None
+
+
+def anfrage(req, c, st, jetzt):
+    try:
+        try:
+            roh = lies_sicher(req, 4096)
+        except (ValueError, OSError):
+            os.unlink(req)                           # Link, FIFO o. ä.: verwerfen
+            return
+        if not roh and jetzt - os.lstat(req).st_mtime < 5:
+            return                                   # wird noch geschrieben
+        os.unlink(req)
+        d = json.loads(roh.decode("utf-8"))
+        grund = " ".join(re.sub(r"[\x00-\x1f\x7f<>{}\[\]`*_#|]", " ", str(d.get("grund", ""))).split())[:300]
+        dringend = d.get("dringend") is True
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+        return antwort(req, False, "Anfrage unlesbar.")
+    if len(grund) < 3:
+        return antwort(req, False, "Grund fehlt.")
+    nein = pruefen(c, st, dringend, jetzt)
+    if nein:
+        log(f"abgelehnt: {nein}")
+        return antwort(req, False, "📵 Kein Anruf: " + nein)
+    nr = nummer()
+    if not nr:
+        return antwort(req, False, "Keine Nummer eingetragen (sudo privatius-telefon erlaubt).")
+    u = str(uuid.uuid4())
+    try:
+        datei(os.path.join(BRUECKE, u + ".json"),
+              json.dumps({"grund": grund, "dringend": dringend, "ts": int(jetzt)}, ensure_ascii=False), VOICEBR_UID)
+        call = (f"Channel: PJSIP/{nr}@{c['trunk']}\nMaxRetries: {max(0, int(c['versuche']) - 1)}\nRetryTime: 60\n"
+                f"WaitTime: {int(c['wartezeit_s'])}\nContext: hermes-anruf\nExtension: s\nPriority: 1\n"
+                f"Setvar: AS_UUID={u}\nArchive: no\n")
+        datei(os.path.join(SPOOL, "tmp", u + ".call"), call, TELEFON_UID, 0o644)
+        os.rename(os.path.join(SPOOL, "tmp", u + ".call"), os.path.join(SPOOL, "outgoing", u + ".call"))
+    except OSError as e:
+        log(f"Fehler: {e}")
+        return antwort(req, False, f"Anruf konnte nicht angelegt werden ({type(e).__name__}).")
+    st["anrufe"] = [t for t in st["anrufe"] if jetzt - t < 7 * 86400] + [int(jetzt)]
+    speichern(st)
+    log(f"Anruf angelegt {u} dringend={dringend}")
+    melden(("🚨 " if dringend else "📞 ") + "Hermes ruft dich an: " + grund)
+    antwort(req, True, "📞 Anruf läuft — das Handy klingelt gleich. Nach der Ansage kann er mit PIN weitersprechen.")
+
+
+def aufraeumen(c, jetzt):
+    for f in glob.glob(os.path.join(BRUECKE, "*.json")):          # nie angenommene Anrufe
+        try:
+            if jetzt - os.lstat(f).st_mtime > c["gueltig_min"] * 60:
+                os.unlink(f)
+        except OSError:
+            pass
+    for f in glob.glob(os.path.join(REQ_DIR, "*.res")):
+        try:
+            if jetzt - os.lstat(f).st_mtime > 120:
+                os.unlink(f)
+        except OSError:
+            pass
+
+
+def main():
+    c, st, jetzt = cfg(), laden(), time.time()
+    if sys.argv[1:] == ["status"]:
+        heute = [t for t in st["anrufe"] if time.localtime(t)[:3] == time.localtime(jetzt)[:3]]
+        print(f"aktiv: {c['aktiv']}  heute: {len(heute)}/{c['max_tag']} (dringend bis {c['max_tag_dringend']})  "
+              f"Abstand {c['abstand_min']} min  Nachtruhe {c['nacht_von']}–{c['nacht_bis']} Uhr  "
+              f"Nummer: {'eingetragen' if nummer() else 'FEHLT'}")
+        for t in st["anrufe"][-5:]:
+            print("  ", time.strftime("%d.%m. %H:%M", time.localtime(t)))
+        return
+    for req in sorted(glob.glob(os.path.join(REQ_DIR, "anruf-*.req"))):
+        anfrage(req, c, st, jetzt)
+    aufraeumen(c, jetzt)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Auto-Update sonntags 08:30 (vor dem Sonntagscheck 09:30)
+
+[Timer]
+OnCalendar=Sun *-*-* 08:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

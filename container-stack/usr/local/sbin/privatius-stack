@@ -1,0 +1,61 @@
+#!/bin/bash
+# privatius-stack 1.1 (2026-12-06; 1.1: auch restart/start/stop-freie englische Namen) — ganzen Container-Stack anzeigen oder neu starten. Als root bzw. mit sudo:
+#   sudo privatius-stack status
+#   sudo privatius-stack neustart            alles (web, ext, alarm, hermes)
+#   sudo privatius-stack neustart hermes     nur ein Teil: hermes | web | ext | alarm
+# Reihenfolge: erst web-/ext-gateway (Hermes nutzt ihre Sockets), dann der Hermes-Pod (startet alle
+# Container im Pod: llmproxy, signal-*, email-gateway, radicale, hermes-agent) und piper-tts.
+# Firewall-Tabellen (privatius_*) und Timer bleiben unberührt.
+set -u
+[ "$(id -u)" = 0 ] || { echo "Bitte mit sudo: sudo privatius-stack ${*:-status}"; exit 1; }
+cd /
+declare -A UNITS=( [web]="webgw:searxng webgw:web-gateway" [ext]="extgw:ext-gateway"
+                   [alarm]="telefon:asterisk telefon:telefon galarm:groupalarm-gateway voicebr:sprachbruecke"
+                   [hermes]="hermes:hermes-gateway-pod hermes:llmproxy hermes:signal-cli hermes:signal-rpc-filter hermes:signal-broker hermes:email-gateway hermes:radicale hermes:hermes-agent hermes:piper-tts" )
+ORDER="web ext alarm hermes"
+u() { systemctl --user -M "$1@" "${@:2}"; }
+
+status() {
+  local bad=0 t e user unit s
+  for t in ${1:-$ORDER}; do
+    for e in ${UNITS[$t]}; do
+      user=${e%%:*}; unit=${e#*:}
+      s=$(u "$user" is-active "$unit" 2>/dev/null); s=${s:-unbekannt}
+      printf '  %-4s %-8s %-20s %s\n' "$([ "$s" = active ] && echo ok || echo '!!')" "$user" "$unit" "$s"
+      [ "$s" = active ] || bad=1
+    done
+  done
+  return $bad
+}
+
+neustart() {
+  local teile=${1:-$ORDER} t
+  for t in $teile; do
+    [ -n "${UNITS[$t]:-}" ] || { echo "Unbekannter Teil: $t (hermes, web, ext, alarm)"; exit 1; }
+  done
+  for t in $ORDER; do
+    [[ " $teile " == *" $t "* ]] || continue
+    echo "== Neustart $t"
+    case $t in
+      web)    u webgw restart searxng; u webgw restart web-gateway ;;
+      ext)    u extgw restart ext-gateway ;;
+      alarm)  u telefon restart asterisk; u telefon restart telefon; u galarm restart groupalarm-gateway; u voicebr restart sprachbruecke ;;
+      hermes) u hermes restart hermes-gateway-pod; u hermes restart piper-tts ;;
+    esac
+  done
+  echo "== warte, bis alles läuft (höchstens 3 Min)"
+  for i in $(seq 1 36); do
+    status "$teile" >/dev/null 2>&1 && break
+    sleep 5
+  done
+  status "$teile"; local rc=$?
+  /usr/local/sbin/privatius-health check </dev/null >/dev/null 2>&1 || true
+  [ $rc = 0 ] && echo "Alles läuft." || echo "ACHTUNG: nicht alles läuft — Logs: journalctl --user -M <benutzer>@ -u <dienst> -n 50"
+  return $rc
+}
+
+case "${1:-status}" in
+  status)            echo "Stack:"; status ;;
+  neustart|restart)  shift; neustart "${*:-}" ;;
+  *) echo "Aufruf: sudo privatius-stack status | neustart [hermes|web|ext|alarm]   (restart = neustart)"; exit 1 ;;
+esac

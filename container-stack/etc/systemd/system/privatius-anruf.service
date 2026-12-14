@@ -1,0 +1,10 @@
+[Unit]
+Description=privatius: Anruf-Anfragen prüfen und Anruf anlegen (feste Nummer, Grenzen)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30
+ExecStart=/usr/local/sbin/privatius-anruf
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

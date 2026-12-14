@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Abfuhrtermine Abfallbetrieb <REGION> holen (sonntags 08:00)
+After=network-online.target
+ConditionPathExists=/etc/privatius/muell.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-muell abrufen

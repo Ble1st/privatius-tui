@@ -1,0 +1,5 @@
+#!/bin/bash
+# laeuft als hermes (ExecStartPost des Pods): laedt /etc/privatius/pod.nft im Pod-Netz
+set -e
+pid=$(podman inspect systemd-hermes-gateway-infra --format '{{.State.Pid}}')
+exec podman unshare nsenter -t "$pid" -n /usr/sbin/nft -f /etc/privatius/pod.nft

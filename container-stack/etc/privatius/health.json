@@ -1,0 +1,16 @@
+{
+  "disk_warn": 85,
+  "disk_alarm": 95,
+  "mem_warn": 10,
+  "mem_alarm": 5,
+  "ssh_session_gap_min": 60,
+  "max_meldungen_pro_stunde": 15,
+  "erinnern_h": 12,
+  "web_meldungen_pro_stunde": 10,
+  "mail_fallback_pro_tag": 3,
+  "backup_marker": "/var/lib/privatius-backup-pub/last-ok",
+  "backup_max_alter_h": 30,
+  "ssh_passwort_erlaubt": [
+    "besitzer"
+  ]
+}

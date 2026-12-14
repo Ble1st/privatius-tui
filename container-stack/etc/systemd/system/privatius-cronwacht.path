@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Zeitplan-Wache (jede Änderung an Hermes' cron/jobs.json prüfen)
+
+[Path]
+PathChanged=/srv/hermes-stack/data/hermes/cron/jobs.json
+Unit=privatius-cronwacht.service
+
+[Install]
+WantedBy=multi-user.target

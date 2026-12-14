@@ -1,0 +1,10 @@
+[Unit]
+Description=privatius: Backup taeglich 03:15
+
+[Timer]
+OnCalendar=*-*-* 03:15
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

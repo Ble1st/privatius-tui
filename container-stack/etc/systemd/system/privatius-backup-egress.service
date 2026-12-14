@@ -1,0 +1,11 @@
+[Unit]
+Description=privatius: Egress-Regeln fuer das Backup (Benutzer pbackup)
+After=firewalld.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/privatius/backup.nft
+
+[Install]
+WantedBy=multi-user.target

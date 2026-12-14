@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Auto-Update der Container-Images mit Prüfung und automatischem Rückweg
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-autoupdate
+TimeoutStartSec=3600

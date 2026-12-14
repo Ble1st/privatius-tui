@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Abfuhrtermine Abfallbetrieb <REGION> holen (sonntags 08:00)
+
+[Timer]
+OnCalendar=Sun *-*-* 08:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

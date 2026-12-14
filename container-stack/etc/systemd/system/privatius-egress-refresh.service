@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Egress-Positivliste - Hostnamen neu aufloesen
+Requisite=privatius-egress.service
+After=privatius-egress.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-egress refresh

@@ -1,0 +1,12 @@
+# CrowdSec (packagecloud). Fuer EL10 gibt es (Stand 2026-12-07) kein Repo; die EL9-Pakete sind statische Go-Binaries.
+# Schluessel: packagecloud (Repo-Metadaten, 6A89E3C2...6E93CD0C) und "Crowdsec Rpm Archive" (Pakete,
+# 9082D8CACBBEB0DAB218BAB04C3D386C3CDF0DB4, gueltig bis 2027-05-12 -> dann neuen Schluessel pruefen).
+[crowdsec]
+name=CrowdSec
+baseurl=https://packagecloud.io/crowdsec/crowdsec/el/9/$basearch
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://packagecloud.io/crowdsec/crowdsec/gpgkey
+       https://packagecloud.io/crowdsec/crowdsec/gpgkey/crowdsec-crowdsec-FED78314A2468CCF.pub.gpg
+enabled=1
+sslverify=1

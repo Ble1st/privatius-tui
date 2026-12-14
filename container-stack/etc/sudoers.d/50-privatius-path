@@ -1,0 +1,2 @@
+# 2026-12-06 privatius: /usr/local/sbin und /usr/local/bin auch mit sudo finden (privatius-stack, privatius-backup, ...)
+Defaults    secure_path = /usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin

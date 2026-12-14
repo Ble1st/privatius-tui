@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: GroupAlarm/sipload-IPs alle 30 min auffrischen
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius-health: Wochenbericht per Signal
+After=network-online.target user@993.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-health woche
+TimeoutStartSec=900

@@ -1,0 +1,13 @@
+# 2026-12-04: Egress fuer Backup (Benutzer pbackup): nur TrueNAS rest-server ueber NetBird
+add table inet privatius_backup
+delete table inet privatius_backup
+table inet privatius_backup {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid != 989 accept
+		ct state established,related accept
+		oifname "lo" accept
+		ip daddr <TRUENAS_NETBIRD_IP> tcp dport 30248 accept
+		counter reject
+	}
+}

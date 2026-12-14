@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Egress-Positivliste alle 10 Minuten aktualisieren
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

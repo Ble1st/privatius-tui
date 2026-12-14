@@ -1,0 +1,290 @@
+#!/usr/bin/python3 -I
+"""privatius-autoupdate 1.0.0 — sonntags Container-Images aktualisieren, mit Prüfung und automatischem Rückweg.
+
+Ablauf je Image aus /etc/privatius/autoupdate.json:
+  1. Selbsttest vorher (frischer Hermes-Container, wie im Sonntagscheck) -> Ausgangslage
+  2. altes Image als :privatius-vorher sichern, neu laden (Hermes: Egress kurz öffnen); unverändert -> fertig
+  3. betroffene Dienste neu starten, dann prüfen:
+     - Dienste laufen und bleiben stabil (kein Neustart in 60 s)
+     - Hermes: Version lesbar, alle Plugins wieder geladen (inkl. Guard), echter Chat-Durchlauf,
+       bei dem der Guard nachweislich mitprüft (neue Zeile im guard-audit.log)
+     - Selbsttest: nichts, was vorher ok war, ist jetzt kaputt
+  4. Fehler -> Rückweg (:privatius-vorher wieder als Image, Neustart) + Alarm per Signal
+Aufruf: privatius-autoupdate [--nur-zeigen]   (--nur-zeigen: nur prüfen, ob es Neues gibt; nichts ändern)
+"""
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+
+VERSION = "1.0.0"
+CFG = "/etc/privatius/autoupdate.json"
+STATE = "/var/lib/privatius-autoupdate"
+MELDUNG = "/var/lib/privatius-sonntag/meldung"          # bestehende Meldequelle (privatius-health)
+GUARD_LOG = "/srv/hermes-stack/data/hermes/logs/guard-audit.log"
+EGRESS = "/usr/local/sbin/privatius-egress"
+SONNTAG = "/usr/local/sbin/privatius-sonntag"
+DEFAULTS = {"aktiv": True, "images": ["docker.io/nousresearch/hermes-agent:latest",
+                                      "docker.io/searxng/searxng:latest",
+                                      "docker.io/library/python:3.12-slim"]}
+NUR_ZEIGEN = "--nur-zeigen" in sys.argv
+# Test des Rückwegs: --test-rueckweg <image> spielt statt eines Downloads das :privatius-vorher-Image ein,
+# lässt die Prüfung absichtlich scheitern und muss automatisch auf das laufende Image zurückgehen.
+TEST_RUECKWEG = sys.argv[sys.argv.index("--test-rueckweg") + 1] if "--test-rueckweg" in sys.argv else ""
+LOG = []
+
+
+def log(msg):
+    line = time.strftime("%H:%M:%S ") + msg
+    LOG.append(line)
+    print(line, flush=True)
+
+
+def run(cmd, timeout=600, inp=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=inp, cwd="/tmp")
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "Zeitüberschreitung"
+
+
+def als(user, *cmd, **kw):
+    uid = pwd.getpwnam(user).pw_uid
+    return run(["sudo", "-u", user, f"XDG_RUNTIME_DIR=/run/user/{uid}", *cmd], **kw)
+
+
+def melden(text, level):
+    os.makedirs(MELDUNG, mode=0o700, exist_ok=True)
+    p = os.path.join(MELDUNG, f"m.{int(time.time() * 1000)}.{os.urandom(3).hex()}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"text": text, "level": level}, f, ensure_ascii=False)
+
+
+def cfg():
+    c = dict(DEFAULTS)
+    try:
+        c.update(json.load(open(CFG)))
+    except FileNotFoundError:
+        pass
+    return c
+
+
+def image_units(img):
+    """-> [(user, unit)] der Quadlets mit Image=<img> (wie im Menü privatius)."""
+    out = []
+    for f in glob.glob("/etc/containers/systemd/users/*/*.container") + \
+            glob.glob("/home/*/.config/containers/systemd/*.container"):
+        try:
+            if not any(re.fullmatch(r"\s*Image\s*=\s*" + re.escape(img) + r"\s*", l) for l in open(f)):
+                continue
+            uid = int(f.split("/")[5]) if f.startswith("/etc/") else os.stat(f).st_uid
+            out.append((pwd.getpwuid(uid).pw_name, os.path.basename(f)[:-len(".container")] + ".service"))
+        except (OSError, KeyError, ValueError):
+            pass
+    return out
+
+
+def image_id(user, img):
+    rc, out, _ = als(user, "podman", "image", "inspect", img, "--format", "{{.Id}}")
+    return out.strip() if rc == 0 else ""
+
+
+def selbsttest():
+    """Selbsttest aus dem Sonntagscheck (frischer Hermes-Container) -> {name: ok}."""
+    try:
+        loader = importlib.machinery.SourceFileLoader("privatius_sonntag", SONNTAG)
+        spec = importlib.util.spec_from_loader("privatius_sonntag", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return {e["name"]: bool(e["ok"]) for e in mod.hermes_test()}
+    except Exception as e:  # noqa: BLE001
+        return {f"Selbsttest nicht ausführbar ({type(e).__name__})": False}
+
+
+def notaus_aktiv():
+    return any(os.path.exists(p) for p in ("/srv/hermes-stack/run/killswitch/llmproxy.disabled",
+                                            "/srv/hermes-stack/run/guard/hermes-ruhemodus"))
+
+
+def neustart(units):
+    for u, n in units:
+        als(u, "systemctl", "--user", "restart", n, timeout=180)
+
+
+def restarts(u, n):
+    rc, out, _ = als(u, "systemctl", "--user", "show", n, "-p", "NRestarts,ActiveState")
+    d = dict(l.split("=", 1) for l in out.split() if "=" in l)
+    return d.get("ActiveState"), int(d.get("NRestarts") or 0)
+
+
+def dienste_stabil(units):
+    time.sleep(45)
+    vorher = {n: restarts(u, n) for u, n in units}
+    time.sleep(60)
+    for u, n in units:
+        st, nr = restarts(u, n)
+        if st != "active" or nr != vorher[n][1]:
+            return f"{n} nicht stabil ({st}, Neustarts {vorher[n][1]}→{nr})"
+    return ""
+
+
+def hermes_pruefen(plugins_vorher):
+    X = ("podman", "exec", "-u", "10000", "-w", "/opt/data", "hermes-agent")
+    rc, ver, err = als("hermes", *X, "hermes", "--version", timeout=60)
+    if rc != 0:
+        return "", f"hermes --version: rc {rc} {err.strip()[-120:]}"
+    ver = ver.split("(")[0].strip()
+    plugins = hermes_plugins()
+    fehlt = sorted(plugins_vorher - plugins)
+    if "privatius-guard" not in plugins:
+        return ver, "privatius-guard nicht geladen"
+    if fehlt:
+        return ver, "Plugins nicht mehr geladen: " + ", ".join(fehlt)
+    # echter Durchlauf: Guard muss den Werkzeugaufruf sehen
+    n = sum(1 for _ in open(GUARD_LOG, errors="replace"))
+    rc, out, err = als("hermes", *X, "hermes", "chat", "--oneshot", "-q",
+                       "Automatischer Update-Test: Rufe das Werkzeug weather auf und antworte nur mit der Temperatur.",
+                       timeout=300)
+    neu = open(GUARD_LOG, errors="replace").read().splitlines()[n:]
+    if not any(re.search(r"\btool weather\b", z) for z in neu):
+        return ver, f"Chat-Test: Guard hat keinen Werkzeugaufruf gesehen (rc {rc})"
+    return ver, ""
+
+
+def hermes_plugins():
+    rc, out, _ = als("hermes", "podman", "exec", "-u", "10000", "-w", "/opt/data", "hermes-agent",
+                     "sh", "-c", "COLUMNS=250 hermes plugins list", timeout=120)
+    return {m.group(1) for m in re.finditer(r"│\s*([a-z0-9][\w.-]*)\s*│\s*enabled\s*│", out)}
+
+
+def hermes_version():
+    rc, out, _ = als("hermes", "podman", "exec", "hermes-agent", "hermes", "--version", timeout=60)
+    return out.split("(")[0].strip() if rc == 0 else "?"
+
+
+def pull(user, img):
+    if user == "hermes":
+        run([EGRESS, "open", "15"])
+    try:
+        return als(user, "podman", "pull", "-q", img, timeout=900)
+    finally:
+        if user == "hermes":
+            run([EGRESS, "close"])
+
+
+def aktualisieren(img, test_vorher):
+    units = image_units(img)
+    if not units:
+        log(f"{img}: keine Unit nutzt das Image — übersprungen")
+        return None
+    users = sorted({u for u, _ in units})
+    vorher_tag = img.rsplit(":", 1)[0] + ":privatius-vorher"
+    ids = {u: image_id(u, img) for u in users}
+    hermes = "hermes" in users
+    plugins_vorher = hermes_plugins() if hermes else set()
+    ver_vorher = hermes_version() if hermes else ""
+    geaendert = []
+    for u in users:
+        if TEST_RUECKWEG == img:
+            rc, _, err = als(u, "podman", "tag", vorher_tag, img)
+            if rc == 0:
+                geaendert.append(u)
+            continue
+        rc, _, err = pull(u, img)
+        if rc != 0:
+            log(f"{img} ({u}): Laden fehlgeschlagen: {err.strip()[-150:]}")
+            for v in geaendert:                  # schon geladene wieder auf das laufende Image setzen
+                als(v, "podman", "tag", ids[v], img)
+            return {"img": img, "ok": False, "text": f"{img}: Laden fehlgeschlagen (nichts geändert)", "rollback": False}
+        neu = image_id(u, img)
+        if neu and neu != ids[u]:
+            geaendert.append(u)
+    if not geaendert:
+        log(f"{img}: aktuell")
+        return None
+    if NUR_ZEIGEN:
+        # nur zeigen: neues Image wieder durch das alte ersetzen, nichts neu starten
+        for u in geaendert:
+            als(u, "podman", "tag", ids[u], img)
+        log(f"{img}: neues Image verfügbar (nur gezeigt, nichts geändert)")
+        return {"img": img, "ok": True, "text": f"{img}: neues Image verfügbar", "rollback": False}
+    for u in geaendert:
+        als(u, "podman", "tag", ids[u], vorher_tag)        # Rückweg = genau das bisher laufende Image
+    betroffen = [(u, n) for u, n in units if u in geaendert]
+    log(f"{img}: neues Image, Neustart {', '.join(n for _, n in betroffen)}")
+    neustart(betroffen)
+    fehler = dienste_stabil(betroffen)
+    ver = ""
+    if not fehler and hermes and "hermes" in geaendert:
+        ver, fehler = hermes_pruefen(plugins_vorher)
+    if not fehler and TEST_RUECKWEG == img:
+        fehler = f"Test des Rückwegs (absichtlich), lief: {hermes_version() if hermes else '-'}"
+    if not fehler:
+        nach = selbsttest()
+        kaputt = [k for k, ok in nach.items() if not ok and test_vorher.get(k)]
+        if kaputt:                       # einmal nachprüfen: externe Aussetzer (z. B. TrueNAS über NetBird)
+            log("Selbsttest-Abweichung, prüfe in 60 s erneut: " + ", ".join(kaputt))
+            time.sleep(60)
+            nach = selbsttest()
+            kaputt = [k for k in kaputt if not nach.get(k)]
+        if kaputt:
+            fehler = "Selbsttest jetzt fehlerhaft: " + ", ".join(kaputt)
+    if not fehler:
+        for u in geaendert:
+            als(u, "podman", "image", "prune", "-f")
+        txt = f"{img}" + (f": {ver_vorher} → {ver}" if ver and ver != ver_vorher else ": neues Image") + " — Prüfungen ok"
+        log(txt)
+        return {"img": img, "ok": True, "text": txt, "rollback": False}
+    # ---- Rückweg
+    log(f"{img}: FEHLER ({fehler}) — Rückweg")
+    for u in geaendert:
+        als(u, "podman", "tag", ids[u], img)
+    neustart(betroffen)
+    zurueck = dienste_stabil(betroffen)
+    return {"img": img, "ok": False, "rollback": True,
+            "text": f"{img}: {fehler}. Zurück auf das vorherige Image" +
+                    (" — läuft wieder." if not zurueck else f" — ACHTUNG, auch danach Probleme: {zurueck}")}
+
+
+def main():
+    c = cfg()
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    if not c.get("aktiv"):
+        log("abgeschaltet (/etc/privatius/autoupdate.json: aktiv=false)")
+        return 0
+    if notaus_aktiv():
+        log("Notaus/Ruhemodus aktiv — kein Update")
+        if not NUR_ZEIGEN:
+            melden("🔄 Auto-Update übersprungen: Notaus/Ruhemodus aktiv.", "info")
+        return 0
+    test_vorher = selbsttest()
+    log(f"Selbsttest vorher: {sum(test_vorher.values())}/{len(test_vorher)} ok")
+    erg = []
+    for img in ([TEST_RUECKWEG] if TEST_RUECKWEG else c.get("images") or []):
+        try:
+            r = aktualisieren(img, test_vorher)
+        except Exception as e:  # noqa: BLE001
+            r = {"img": img, "ok": False, "rollback": False, "text": f"{img}: interner Fehler {type(e).__name__}: {e}"}
+            log(r["text"])
+        if r:
+            erg.append(r)
+    json.dump({"zeit": int(time.time()), "version": VERSION, "ergebnis": erg, "log": LOG},
+              open(os.path.join(STATE, "letzter-lauf.json"), "w"), ensure_ascii=False, indent=1)
+    if NUR_ZEIGEN or not erg:
+        return 0
+    schlecht = [r for r in erg if not r["ok"]]
+    kopf = "⚠️ Auto-Update mit Problemen:" if schlecht else "🔄 Auto-Update erledigt:"
+    melden("\n".join([kopf] + [("✅ " if r["ok"] else "❌ ") + r["text"] for r in erg]),
+           "alarm" if any(r["rollback"] for r in schlecht) else ("warn" if schlecht else "info"))
+    return 1 if schlecht else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

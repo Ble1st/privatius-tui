@@ -1,0 +1,21 @@
+[Unit]
+Description=privatius: Koeder-Anforderungen und Meldungen (web-/ext-gateway, Backup, GroupAlarm, Telefon, Pentest)
+
+[Path]
+DirectoryNotEmpty=/srv/hermes-stack/run/privatius-koeder
+DirectoryNotEmpty=/var/lib/webgw-meldung/koeder
+DirectoryNotEmpty=/var/lib/webgw-meldung/meldung
+DirectoryNotEmpty=/var/lib/extgw-meldung/meldung
+DirectoryNotEmpty=/var/lib/privatius-backup-meldung
+DirectoryNotEmpty=/var/lib/galarm-meldung/meldung
+DirectoryNotEmpty=/var/lib/voicebr-meldung/meldung
+DirectoryNotEmpty=/var/lib/pentest-meldung/meldung
+DirectoryNotEmpty=/var/lib/privatius-sonntag/meldung
+DirectoryNotEmpty=/var/lib/privatius-muell/meldung
+DirectoryNotEmpty=/var/lib/privatius-skill/meldung
+DirectoryNotEmpty=/var/lib/privatius-cronwacht/meldung
+DirectoryNotEmpty=/var/lib/privatius-pip/meldung
+MakeDirectory=no
+
+[Install]
+WantedBy=paths.target

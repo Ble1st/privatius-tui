@@ -1,0 +1,230 @@
+#!/usr/bin/python3 -I
+"""privatius-sonntag 1.0 (2026-12-14) — Sonntagscheck: Selbsttest aller Hermes-Wege + Hermes-Update-Bericht.
+
+1. Selbsttest im Hermes-Container (uid 10000, /opt/privatius/sonntag/selbsttest_hermes.py, nur lesend):
+   Kalender, Aufgaben, Wetter, Warnungen, Mail, Server, TrueNAS, Pentest, Archiv, Sprache, Gedächtnis, API, Anruf.
+2. Host: Asterisk bei sipload angemeldet, sprachbruecke erreichbar, Path-Units, Rücksicherungstest, Platzhalter.
+3. Hermes-Updates: laufende Version gegen GitHub-Releases (NousResearch/hermes-agent); neue Versionen mit den Zeilen,
+   die Guard, Plugins, Config oder Sicherheit betreffen könnten.
+Ergebnis per Signal (Spool /var/lib/privatius-sonntag/meldung) und nach /var/lib/privatius-sonntag/ergebnis.json.
+
+    privatius-sonntag            prüfen und melden
+    privatius-sonntag --nur-zeigen
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+STATE = "/var/lib/privatius-sonntag"
+MELDUNG = STATE + "/meldung"
+TEST = "/opt/privatius/sonntag/selbsttest_hermes.py"
+REPO = "NousResearch/hermes-agent"
+# Nur Abschnitte, die den eigenen Umbau (Guard, Plugins, config.yaml, Memory-Provider) betreffen können
+ABSCHNITT = re.compile(r"breaking|security|sicherheit|deprecat|migrat|upgrad|removed|entfernt|action required", re.I)
+ZEILE = re.compile(r"^\W*(breaking|security fix|deprecat|removed)\b", re.I)
+
+
+def run(cmd, timeout=600, inp=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=inp, cwd="/tmp")
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "Zeitüberschreitung"
+
+
+def als(user, uid, *cmd, **kw):
+    return run(["sudo", "-u", user, f"XDG_RUNTIME_DIR=/run/user/{uid}", *cmd], **kw)
+
+
+def hermes_test():
+    # 2026-12-14 (Sicherheitsreview): nicht im laufenden Agent-Prozess (ein kompromittierter Agent könnte das
+    # Ergebnis schönen), sondern in einem frischen Wegwerf-Container aus demselben Image, mit denselben Mounts
+    # und im selben Pod (Netz), ohne Capabilities.
+    _, img, _ = als("hermes", 993, "podman", "inspect", "hermes-agent", "--format", "{{.Image}}")
+    rc, out, err = als("hermes", 993, "podman", "run", "--rm", "-i", "--pod", "systemd-hermes-gateway",
+                       "--volumes-from", "hermes-agent", "--env-file", "/srv/hermes-stack/.env",
+                       "--user", "10000", "--workdir", "/tmp", "--cap-drop=all",
+                       "--security-opt=no-new-privileges", "--memory=512m", "--log-driver=none",
+                       "--entrypoint", "/opt/hermes/.venv/bin/python", img.strip(), "-I", "-",
+                       inp=open(TEST).read(), timeout=900)
+    erg = []
+    for z in out.splitlines():
+        try:
+            erg.append(json.loads(z))
+        except ValueError:
+            pass
+    if not erg:
+        erg.append({"name": "Selbsttest (frischer Hermes-Container)", "ok": False, "info": (err or f"rc {rc}").strip()[-160:]})
+    return erg
+
+
+def host_test():
+    erg = []
+
+    def p(name, ok, info=""):
+        erg.append({"name": name, "ok": bool(ok), "info": info})
+
+    rc, out, _ = als("telefon", 986, "podman", "exec", "asterisk", "asterisk", "-rx", "pjsip show registrations")
+    p("Telefon: sipload angemeldet", "Registered" in out, "Registered" if "Registered" in out else out.strip()[-80:])
+    try:
+        socket.create_connection(("127.0.0.1", 9092), timeout=5).close()
+        p("Telefon: Sprachbrücke", True, "lauscht")
+    except OSError as e:
+        p("Telefon: Sprachbrücke", False, str(e))
+    for u in ("privatius-spool.path", "privatius-anruf.path", "privatius-seal.path", "brain-sleep.timer",
+              "privatius-backup.timer", "privatius-restoretest.timer", "privatius-health.timer",
+              "privatius-sandbox-gateway.service", "privatius-sandbox-egress.service",
+              "privatius-autoupdate.timer", "privatius-skill.path", "privatius-cronwacht.path",
+              "privatius-pip.path", "privatius-arbeit-hermes.service", "privatius-arbeit-sandbox.service"):
+        rc, out, _ = run(["systemctl", "is-active", u])
+        p(f"Dienst {u}", out.strip() == "active", out.strip())
+    try:
+        d = json.load(open("/var/lib/privatius-autoupdate/letzter-lauf.json"))
+        schlecht = [r["text"] for r in d.get("ergebnis", []) if not r.get("ok")]
+        p("Auto-Update (letzter Lauf)", not schlecht, "; ".join(schlecht)[:120] or
+          (", ".join(r["text"] for r in d.get("ergebnis", []))[:120] or "nichts Neues"))
+    except (OSError, ValueError):
+        p("Auto-Update (letzter Lauf)", True, "noch kein Lauf")
+    # Härtung 14.12.: Gateway-Sockets nur für Hermes (uid 109999) erreichbar
+    schlecht = []
+    for d in ("alarm", "ext", "pentest", "sandbox", "web"):
+        try:
+            st = os.stat(f"/srv/hermes-stack/run/{d}")
+            if st.st_mode & 0o7777 != 0o2710 or st.st_gid != 109999:
+                schlecht.append(f"{d} {oct(st.st_mode & 0o7777)}/{st.st_gid}")
+        except OSError as e:
+            schlecht.append(f"{d} {e.strerror}")
+    p("Gateway-Sockets nur für Hermes", not schlecht, ", ".join(schlecht) or "2710, Gruppe 109999")
+    # 14.12.: Zeitplan-Wache — kein Job darf die Cron-Regeln verletzen (Wache hält sie sonst sofort an)
+    rc, out, _ = run(["/usr/local/sbin/privatius-cronwacht", "--nur-zeigen"])
+    p("Zeitpläne regelkonform", rc == 0 and out.strip().endswith(" 0 Verstöße"), out.strip().splitlines()[-1][:80] if out.strip() else f"rc {rc}")
+    # 14.12.: Arbeitsordner — git-Schutz vorhanden, Ansichten eingehängt, Dateien gehören besitzer
+    rc, out, _ = run(["sh", "-c", "head -2 /usr/local/bin/git; findmnt -n -o FSTYPE -M /srv/hermes-stack/arbeit/hermes; "
+                      "findmnt -n -o FSTYPE -M /srv/hermes-stack/arbeit/sandbox; find /home/besitzer/hermes -xdev ! -user besitzer | head -3"])
+    zeilen = out.splitlines()
+    p("Arbeitsordner (bindfs + git-Schutz)", len(zeilen) >= 4 and "git-schutz" in zeilen[1]
+      and zeilen[2:4] == ["fuse.bindfs", "fuse.bindfs"] and len(zeilen) == 4, " ".join(zeilen[4:])[:80] or "ok")
+    st = os.stat("/srv/hermes-stack/run/skill")
+    p("Skill-Vorschläge: Spool 1733 root", st.st_uid == 0 and st.st_mode & 0o7777 == 0o1733, oct(st.st_mode & 0o7777))
+    rc, out, _ = run(["lsattr", "-d", "/srv/hermes-stack/data/hermes/logs/guard-audit.log"])
+    p("Guard-Protokoll nur anhängbar", rc == 0 and "a" in out.split()[0], out.split()[0] if out else f"rc {rc}")
+    rc, out, _ = run(["find", "/srv/hermes-stack/data/hermes", "-context", "*:c[0-9]*"])
+    n = len(out.splitlines())
+    p("Hermes-Daten ohne fremde SELinux-Labels", n == 0, f"{n} Dateien (chcon -R -l s0)" if n else "ok")
+    # Terminal-Sandbox Ende-zu-Ende: aus dem Hermes-Container, ohne Netz, ohne Hermes-Daten
+    cl = ["podman", "exec", "-u", "10000", "hermes-agent", "python3", "-I",
+          "/opt/data/plugins/dispatch/privatius_sandbox.py"]
+    als("hermes", 993, *cl, "spawn", "sonntagstest")
+    rc, out, _ = als("hermes", 993, *cl, "exec", "sonntagstest", "sh", "-c",
+                     "hostname; test -e /opt/data && echo DATEN; python3 -c \"import socket;socket.create_connection(('1.1.1.1',53),3)\" 2>/dev/null && echo NETZ; true")
+    als("hermes", 993, *cl, "delete", "sonntagstest")
+    p("Terminal-Sandbox (ohne Netz/Daten)", rc == 0 and out.split()[:1] == ["sandbox"] and "NETZ" not in out and "DATEN" not in out,
+      " ".join(out.split())[:60] or f"rc {rc}")
+    try:
+        d = json.load(open("/var/lib/privatius-backup/restoretest.json"))
+        alt = (time.time() - d.get("ende", 0)) / 86400
+        p("Rücksicherungstest", d.get("ok") and alt < 8,
+          f"vor {alt:.0f} Tagen, {(d.get('vergleich') or {}).get('abweichend', '?')} abweichend" if d.get("ok")
+          else "; ".join(d.get("fehler") or ["nicht ok"]))
+    except (OSError, ValueError) as e:
+        p("Rücksicherungstest", False, type(e).__name__)
+    rc, out, _ = als("hermes", 993, "podman", "exec", "-u", "10000", "-w", "/opt/data", "hermes-agent",
+                     "hermes", "inbox", "--json")
+    try:
+        d = json.loads(out[out.index("{"):])
+        att = d.get("needs_attention") or d.get("attention") or []
+        p("Hermes-Inbox (hängende Jobs)", not att, f"{len(att)} brauchen Aufmerksamkeit" if att else "alles erledigt")
+    except (ValueError, AttributeError):
+        p("Hermes-Inbox (hängende Jobs)", False, f"nicht lesbar (rc {rc})")
+    if os.path.exists("/etc/privatius/muell.json"):
+        try:
+            m = json.load(open("/var/lib/privatius-muell/termine.json"))
+            alt = (time.time() - m.get("stand", 0)) / 86400
+            p("Müllabfuhr-Termine", alt < 9 and m.get("termine"), f"Stand vor {alt:.0f} Tagen, {len(m.get('termine', []))} Termine")
+        except (OSError, ValueError) as e:
+            p("Müllabfuhr-Termine", False, type(e).__name__)
+    else:
+        p("Müllabfuhr-Termine", True, "Adresse noch nicht eingetragen (sudo privatius-muell adresse)")
+    return erg
+
+
+def version():
+    rc, out, _ = als("hermes", 993, "podman", "exec", "hermes-agent", "hermes", "--version")
+    m = re.search(r"v(\d+\.\d+\.\d+)", out)
+    return m.group(1) if m else None
+
+
+def vt(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+def updates():
+    akt = version()
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases?per_page=15",
+                                     headers={"Accept": "application/vnd.github+json", "User-Agent": "privatius-sonntag"})
+        rel = json.load(urllib.request.urlopen(req, timeout=20))
+    except Exception as e:  # noqa: BLE001
+        return [f"Hermes-Updates: GitHub nicht abrufbar ({type(e).__name__})"]
+    if not akt:
+        return ["Hermes-Updates: laufende Version nicht ermittelbar"]
+    neu = [r for r in rel if not r.get("draft") and not r.get("prerelease") and "canary" not in r.get("tag_name", "") and vt(r.get("tag_name", "0")) > vt(akt)]
+    if not neu:
+        return [f"Hermes v{akt} ist aktuell."]
+    z = [f"Hermes v{akt} läuft, neu bei GitHub: " + ", ".join(r["tag_name"] for r in neu[:6])
+         + (" — Image-Update über die TUI (Bereich images)." if neu else "")]
+    treffer = []
+    for r in neu[:6]:
+        im = False
+        for l in (r.get("body") or "").splitlines():
+            if re.match(r"^\s*(#{1,6}\s|\*\*[^*]+\*\*\s*:?\s*$)", l):
+                im = bool(ABSCHNITT.search(l))
+                continue
+            t = re.sub(r"[*_`>\[\]]|\(https?://[^)]*\)", "", l).strip(" -•\t")
+            if len(t) > 10 and (im or ZEILE.match(t)):
+                treffer.append(f"• {r['tag_name']}: {t[:140]}")
+    if treffer:
+        z.append("Prüfen (Guard/Plugins/Config/Sicherheit):")
+        z += treffer[:8]
+        if len(treffer) > 8:
+            z.append(f"… und {len(treffer) - 8} weitere Zeilen (Release-Notes auf GitHub)")
+    return z
+
+
+def melden(text, level):
+    os.makedirs(MELDUNG, mode=0o700, exist_ok=True)
+    p = os.path.join(MELDUNG, f"m.{int(time.time() * 1000)}.{os.urandom(3).hex()}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"text": text, "level": level}, f, ensure_ascii=False)
+
+
+def main():
+    erg = hermes_test() + host_test()
+    fehler = [e for e in erg if not e["ok"]]
+    upd = updates()
+    z = [f"🧪 Sonntagscheck: {len(erg) - len(fehler)}/{len(erg)} Prüfungen ok."]
+    if fehler:
+        z.append("Fehler:")
+        z += [f"❌ {e['name']}: {e['info']}" for e in fehler]
+    z.append("")
+    z += upd
+    text = "\n".join(z)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    json.dump({"zeit": int(time.time()), "pruefungen": erg, "updates": upd}, open(STATE + "/ergebnis.json", "w"),
+              ensure_ascii=False, indent=1)
+    if "--nur-zeigen" in sys.argv:
+        print(text)
+        for e in erg:
+            print(("ok   " if e["ok"] else "FEHL ") + f"{e['name']}: {e['info']} ({e.get('s', '')} s)")
+        return
+    melden(text, "warn" if fehler else "info")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,76 @@
+#!/bin/bash
+# privatius-telefon 1.0 (2026-12-07) — Hermes am Telefon (eingehend) einrichten. Als root / mit sudo.
+#
+#   sudo privatius-telefon pin            PIN setzen (verdeckt, zweimal, mind. 6 Ziffern)
+#   sudo privatius-telefon erlaubt [NR]   Nummer, die Hermes anrufen darf (Standard: deine Signal-Nummer)
+#   sudo privatius-telefon entsperren     PIN-Sperre nach Fehlversuchen aufheben
+#   sudo privatius-telefon status
+#
+# Ablauf eines Anrufs: deine sipload-Nummer anrufen -> Asterisk prüft die Anrufernummer -> PIN + Raute
+# -> mit Hermes sprechen. Tasten: 9 auflegen, # Antwort abbrechen, 0 letzte Antwort wiederholen.
+set -euo pipefail
+umask 077
+cd /
+VB_UID=$(id -u voicebr); TEL_UID=986
+PIN=/var/lib/voicebr-pin/pin
+STATE=/var/lib/voicebr-state
+ERL=/etc/privatius/telefon/asterisk/extensions-erlaubt.conf
+BROKER_CFG=/srv/hermes-stack/signal-broker.json
+[[ $EUID -eq 0 ]] || { echo "Bitte mit sudo aufrufen."; exit 1; }
+ast() { ( cd /tmp && sudo -u telefon XDG_RUNTIME_DIR=/run/user/$TEL_UID podman exec asterisk asterisk -rx "$1" ); }
+lbl() { chcon -t container_file_t -l s0 "$1" 2>/dev/null || true; }
+
+case "${1:-}" in
+pin)
+  read -r -s -p "Neue Telefon-PIN (nur Ziffern, mind. 6): " a </dev/tty; echo
+  read -r -s -p "Noch einmal: " b </dev/tty; echo
+  [[ $a == "$b" ]] || { echo "nicht gleich — nichts geändert"; exit 1; }
+  [[ $a =~ ^[0-9]{6,16}$ ]] || { echo "nur Ziffern, 6 bis 16 Stellen — nichts geändert"; exit 1; }
+  printf '%s' "$a" | python3 -I -c '
+import hashlib, os, sys
+pin = sys.stdin.read().encode(); salz = os.urandom(16); it = 600000
+h = hashlib.pbkdf2_hmac("sha256", pin, salz, it).hex()
+print("pbkdf2_sha256$%d$%s$%s" % (it, salz.hex(), h))' > "$PIN.neu"
+  unset a b
+  chown "$VB_UID:$VB_UID" "$PIN.neu"; chmod 0400 "$PIN.neu"; lbl "$PIN.neu"; mv -f "$PIN.neu" "$PIN"
+  echo "  PIN gesetzt (nur als PBKDF2-Hash gespeichert)"
+  ;;
+erlaubt)
+  nr=${2:-}
+  if [[ -z $nr ]]; then
+    sig=$(python3 -I -c "import json;print(json.load(open('$BROKER_CFG')).get('recipient',''))" 2>/dev/null || true)
+    [[ $sig == +49* ]] && sig="0${sig#+49}"
+    read -r -p "Nummer, die Hermes anrufen darf [$sig]: " nr </dev/tty; nr=${nr:-$sig}
+  fi
+  [[ $nr == +49* ]] && nr="0${nr#+49}"
+  [[ $nr =~ ^[0-9]{6,20}$ ]] || { echo "ungültig"; exit 1; }
+  printf '; erzeugt von privatius-telefon erlaubt (%s) — nur auf dem Server\n[globals]\nERLAUBT=%s\n' "$(date -Is)" "$nr" > "$ERL.neu"
+  chown "$TEL_UID:$TEL_UID" "$ERL.neu"; chmod 0400 "$ERL.neu"; lbl "$ERL.neu"; mv -f "$ERL.neu" "$ERL"
+  ast 'dialplan reload' >/dev/null && echo "  Hermes darf angerufen werden von: ${nr:0:4}…${nr: -2}"
+  ;;
+entsperren)
+  rm -f "$STATE/pin-fehler.json" && echo "  PIN-Fehlversuche gelöscht, Telefon entsperrt"
+  ;;
+status)
+  printf '  sprachbruecke: %s\n' "$(systemctl --user -M voicebr@ is-active sprachbruecke 2>/dev/null || true)"
+  printf '  PIN: %s\n' "$([[ -s $PIN ]] && echo gesetzt || echo 'FEHLT (sudo privatius-telefon pin)')"
+  printf '  erlaubte Nummer: %s\n' "$([[ -s $ERL ]] && sed -n 's/^ERLAUBT=\(....\).*\(..\)$/\1…\2/p' "$ERL" || echo 'keine (sudo privatius-telefon erlaubt)')"
+  python3 -I - <<'PY'
+import json, time
+try:
+    f = [t for t in json.load(open("/var/lib/voicebr-state/pin-fehler.json")) if time.time() - t < 86400]
+    print(f"  PIN-Fehlversuche (24 h): {len(f)}" + ("  -> GESPERRT" if len(f) >= 5 else ""))
+except Exception:
+    print("  PIN-Fehlversuche (24 h): 0")
+try:
+    t = json.load(open("/var/lib/voicebr-state/tag.json"))
+    if t["tag"] == int(time.time()) // 86400:
+        print(f"  heute: {t['anrufe']} Anrufe, {t['sekunden'] // 60} min")
+except Exception:
+    pass
+PY
+  ast 'pjsip show registrations' 2>/dev/null | grep -E 'sipload' | sed 's/^/  SIP: /' || true
+  ;;
+*)
+  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

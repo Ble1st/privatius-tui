@@ -1,0 +1,8 @@
+{
+  "aktiv": true,
+  "images": [
+    "docker.io/nousresearch/hermes-agent:latest",
+    "docker.io/searxng/searxng:latest",
+    "docker.io/library/python:3.12-slim"
+  ]
+}

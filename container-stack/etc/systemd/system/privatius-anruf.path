@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Anruf-Anfragen von Hermes (Hermes ruft den Besitzer an)
+
+[Path]
+PathChanged=/srv/hermes-stack/run/anruf
+Unit=privatius-anruf.service
+
+[Install]
+WantedBy=multi-user.target

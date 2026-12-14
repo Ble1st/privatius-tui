@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: Paket-Anträge prüfen (PyPI), Besitzer per Signal fragen
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+ExecStart=/usr/local/sbin/privatius-pip
+PrivateTmp=yes

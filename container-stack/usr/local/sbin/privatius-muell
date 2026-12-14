@@ -1,0 +1,260 @@
+#!/usr/bin/python3 -I
+"""privatius-muell 1.0 (2026-12-14) — Abfuhrtermine Landkreis <REGION> (Abfallbetrieb <REGION>), Erinnerung per Signal.
+
+Quelle: portal.awb-<REGION>.de (Formular-Sitzung -> iCal-Export, wie hacs_waste_collection_schedule/awb_<REGION>_de).
+Die Adresse steht nur auf dem Server (/etc/privatius/muell.json), eingetragen mit:
+
+    sudo privatius-muell adresse     Ort, Straße, Hausnummer wählen (geprüft gegen die Listen des AWB)
+    sudo privatius-muell abrufen     Termine holen (Timer sonntags + nach "adresse")
+    sudo privatius-muell erinnern    Abend vorher: "Morgen: Restmüll, Papier" (Timer täglich 18:00)
+    sudo privatius-muell status      nächste Termine
+
+Termine für Hermes: /srv/hermes-stack/data/hermes/privatius/muell.json (Werkzeug muell_termine, nur lesen).
+"""
+import datetime
+import html
+import http.cookiejar
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+URL = "https://<ABFALL_PORTAL_HOST>/WasteManagement<REGION>/WasteManagementServlet"
+CFG = "/etc/privatius/muell.json"
+STATE = "/var/lib/privatius-muell"
+TERMINE = STATE + "/termine.json"
+MELDUNG = STATE + "/meldung"
+HERMES = "/srv/hermes-stack/data/hermes/privatius/muell.json"
+HERMES_UID = 109999
+ARTEN = {"Restabfallbehaelter": "Restmüll (grau)", "Bioabfallbehaelter": "Bio (braun)",
+         "Papierbehaelter": "Papier (blau)", "Wertstoffbehaelter": "Wertstoff (gelb)"}
+
+
+class Formular(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.versteckt, self.zeitraum, self.optionen, self._sel = {}, [], {}, None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "input" and a.get("type", "").lower() == "hidden" and a.get("name"):
+            self.versteckt[a["name"]] = a.get("value", "")
+        elif tag == "input" and a.get("name") == "Zeitraum":
+            self.zeitraum.append(a.get("value", ""))
+        elif tag == "select":
+            self._sel = a.get("name")
+            self.optionen.setdefault(self._sel, [])
+        elif tag == "option" and self._sel:
+            v = html.unescape(a.get("value", "")).replace("\xa0", " ").strip()
+            if v:
+                self.optionen[self._sel].append(v)
+
+    def handle_endtag(self, tag):
+        if tag == "select":
+            self._sel = None
+
+
+class Sitzung:
+    def __init__(self):
+        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        f = self._lesen(self.op.open(URL + "?SubmitAction=wasteDisposalServices&InFrameMode=TRUE", timeout=30))
+        self.form = f
+
+    @staticmethod
+    def _lesen(r):
+        f = Formular()
+        f.feed(r.read().decode("utf-8", "replace"))
+        return f
+
+    def post(self, felder):
+        r = self.op.open(URL, urllib.parse.urlencode(felder).encode(), timeout=30)
+        return r.read().decode("utf-8", "replace")
+
+
+def strassen(ort):
+    s = Sitzung()
+    a = dict(s.form.versteckt, Ort=ort, SubmitAction="CITYCHANGED")
+    f = Formular()
+    f.feed(s.post(a))
+    return [x for x in f.optionen.get("Strasse", []) if not x.lower().startswith("bitte")]
+
+
+def ics_holen(c):
+    termine, fehlt = set(), []
+    s = Sitzung()
+    for z in s.form.zeitraum or [""]:
+        s = Sitzung()                                    # je Zeitraum eine frische Sitzung (wie im Browser)
+        a = dict(s.form.versteckt, Ort=c["ort"], Strasse=c["strasse"], Hausnummer=str(c["hausnummer"]),
+                 Hausnummerzusatz=c.get("zusatz", ""), Zeitraum=z, SubmitAction="CITYCHANGED")
+        s.post(a)
+        a["SubmitAction"] = "forward"
+        for i in range(1, 11):
+            a[f"ContainerGewaehlt_{i}"] = "on"
+        s.post(a)
+        a.update(ApplicationName="com.athos.kd.<REGION>.AbfuhrTerminModel", SubmitAction="filedownload_ICAL")
+        ics = s.post(a).replace("\r\n ", "")
+        if "BEGIN:VCALENDAR" not in ics:      # z. B. Jahr ohne restliche Termine oder Adresse unbekannt
+            fehlt.append(z or "Zeitraum")
+            continue
+        for ev in ics.split("BEGIN:VEVENT")[1:]:
+            d = re.search(r"DTSTART[^:]*:(\d{8})", ev)
+            n = re.search(r"SUMMARY[^:]*:(.*)", ev)
+            if d and n:
+                art = n.group(1).strip()
+                termine.add((f"{d.group(1)[:4]}-{d.group(1)[4:6]}-{d.group(1)[6:]}", ARTEN.get(art, art)))
+    if not termine:
+        raise RuntimeError("keine Termine (" + ", ".join(fehlt) + ") — Ort/Straße/Hausnummer richtig?")
+    return sorted(termine)
+
+
+def cfg():
+    try:
+        return json.load(open(CFG))
+    except (OSError, ValueError):
+        return None
+
+
+def schreiben(pfad, daten, uid=0, modus=0o600):
+    """Sicher schreiben, auch in Ordner, die der Agent beschreiben kann (Sicherheitsreview 14.12.):
+    Verzeichnis per O_NOFOLLOW öffnen, Temp-Datei exklusiv ohne Symlink-Folgen anlegen, Rechte per fd setzen."""
+    d, name = os.path.split(pfad)
+    if not os.path.lexists(d):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        tmp = f".{name}.{os.getpid()}.tmp"
+        try:
+            os.unlink(tmp, dir_fd=dfd)          # entfernt notfalls einen untergeschobenen Link selbst
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(daten, f, ensure_ascii=False, indent=1)
+            os.fchmod(f.fileno(), modus)
+            os.fchown(f.fileno(), uid, uid)
+        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def melden(text, level="info"):
+    os.makedirs(MELDUNG, mode=0o700, exist_ok=True)
+    p = os.path.join(MELDUNG, f"m.{int(time.time() * 1000)}.{os.urandom(3).hex()}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"text": text, "level": level}, f, ensure_ascii=False)
+
+
+def laden():
+    try:
+        return json.load(open(TERMINE))
+    except (OSError, ValueError):
+        return {}
+
+
+def abrufen(laut=True):
+    c = cfg()
+    if not c:
+        sys.exit("Keine Adresse eingetragen: sudo privatius-muell adresse")
+    st = laden()
+    try:
+        t = ics_holen(c)
+        if not t:
+            raise RuntimeError("keine Termine erhalten")
+    except Exception as e:  # noqa: BLE001
+        st["fehler"] = st.get("fehler", 0) + 1
+        schreiben(TERMINE, st)
+        if st["fehler"] == 3:
+            melden(f"⚠️ Abfuhrtermine seit 3 Versuchen nicht abrufbar ({type(e).__name__}: {str(e)[:100]})", "warn")
+        sys.exit(f"Fehler: {e}")
+    heute = datetime.date.today().isoformat()
+    st = {"stand": int(time.time()), "fehler": 0, "ort": c["ort"],
+          "termine": [{"datum": d, "art": a} for d, a in t if d >= heute]}
+    schreiben(TERMINE, st)
+    schreiben(HERMES, {"stand": time.strftime("%d.%m.%Y %H:%M"), "termine": st["termine"][:120],
+                       "hinweis": "Abfuhrtermine Abfallbetrieb <REGION> für die eingetragene Adresse"}, HERMES_UID, 0o644)
+    if laut:
+        print(f"{len(st['termine'])} Termine bis {st['termine'][-1]['datum'] if st['termine'] else '-'} gespeichert.")
+
+
+WT = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+
+
+def fmt(d):
+    x = datetime.date.fromisoformat(d)
+    return f"{WT[x.weekday()]} {x.strftime('%d.%m.')}"
+
+
+def erinnern():
+    st = laden()
+    if not st.get("termine"):
+        return
+    morgen = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    arten = [t["art"] for t in st["termine"] if t["datum"] == morgen]
+    if arten:
+        melden("🗑️ Morgen (" + fmt(morgen) + ") Abfuhr: " + ", ".join(arten) + " — heute Abend rausstellen.")
+    if time.time() - st.get("stand", 0) > 10 * 86400 or st["termine"][-1]["datum"] < morgen:
+        melden("⚠️ Abfuhrtermine veraltet — Abruf prüfen: sudo privatius-muell abrufen", "warn")
+
+
+def waehle(frage, liste):
+    def norm(s):
+        return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower().replace("str.", "strasse")
+    while True:
+        e = input(frage).strip()
+        if not e:
+            continue
+        treffer = [x for x in liste if norm(x) == norm(e)] or [x for x in liste if norm(e) in norm(x)]
+        if len(treffer) == 1:
+            return treffer[0]
+        if not treffer:
+            print("  Nicht gefunden. Beispiele:", ", ".join(liste[:8]))
+        else:
+            print("  Mehrere Treffer:", ", ".join(treffer[:15]))
+
+
+def adresse():
+    s = Sitzung()
+    orte = [x for x in s.form.optionen.get("Ort", []) if not x.lower().startswith("bitte")]
+    print(f"Abfallbetrieb <REGION>: {len(orte)} Orte.")
+    ort = waehle("Ort: ", orte)
+    st = strassen(ort)
+    strasse = waehle(f"Straße in {ort} ({len(st)} Straßen): ", st) if st else ""
+    while True:
+        hn = input("Hausnummer (z. B. 15 oder 15a): ").strip()
+        m = re.fullmatch(r"(\d+)\s*([A-Za-z]?(?:/\d+)?)", hn)
+        if m:
+            break
+        print("  Bitte Zahl, ggf. mit Buchstabe.")
+    c = {"ort": ort, "strasse": strasse, "hausnummer": int(m.group(1)), "zusatz": m.group(2)}
+    print("Prüfe beim AWB …")
+    t = ics_holen(c)
+    if not t:
+        sys.exit("Keine Termine für diese Adresse — nichts gespeichert.")
+    schreiben(CFG, c, 0, 0o600)
+    print(f"Gespeichert. {len(t)} Termine, z. B.: " + "; ".join(f"{fmt(d)} {a}" for d, a in t[:4]))
+    abrufen(laut=False)
+
+
+def status():
+    c, st = cfg(), laden()
+    print("Adresse:", "eingetragen (" + c["ort"] + ")" if c else "FEHLT (sudo privatius-muell adresse)")
+    if st.get("stand"):
+        print("Stand:", time.strftime("%d.%m.%Y %H:%M", time.localtime(st["stand"])), "| Fehlversuche:", st.get("fehler", 0))
+    for t in (st.get("termine") or [])[:10]:
+        print(f"  {fmt(t['datum'])}  {t['art']}")
+
+
+def main():
+    cmd = (sys.argv[1:] or ["status"])[0]
+    {"adresse": adresse, "abrufen": abrufen, "erinnern": erinnern, "status": status}.get(
+        cmd, lambda: sys.exit(__doc__))()
+
+
+if __name__ == "__main__":
+    main()

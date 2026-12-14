@@ -1,0 +1,322 @@
+#!/usr/bin/python3 -I
+"""privatius-pip 1.0.0 — Python-Pakete für Hermes' Sandbox nur mit Freigabe des Besitzers.
+
+Die Sandbox hat kein Netz; pip installiert dort nur aus /opt/wheelhouse (= /var/lib/sandbox/wheelhouse, read-only).
+Hermes beantragt ein Paket (Werkzeug paket_beantragen) -> /srv/hermes-stack/run/pip (Path-Unit) -> root holt die
+Eckdaten von PyPI und schickt sie mit Code per Signal -> /pipok <code> lädt das Paket samt Abhängigkeiten als fertige
+Wheels herunter (nie Quellpakete: kein fremder Code beim Herunterladen; Download in einem Wegwerf-Container als
+nobody) und legt sie ins Wheelhouse. /pipnein <code> lehnt ab.
+
+Root-Befehle: privatius-pip liste | neu-senden <name> | entfernen <name> | herunterladen <name> <version>
+"""
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+
+VERSION = "1.0.0"
+SPOOL = "/srv/hermes-stack/run/pip"
+STATE = "/var/lib/privatius-pip"
+OFFEN = STATE + "/offen.json"
+MELDUNG = STATE + "/meldung"
+WHEELHOUSE = "/var/lib/sandbox/wheelhouse"
+IMAGE = "docker.io/library/python:3.13-slim-trixie"   # gleiche Basis wie die Sandbox (Python 3.13, glibc/x86_64)
+TTL = 24 * 3600
+MAX_OFFEN = 5
+MAX_MB, MAX_DATEIEN = 500, 80
+FEHL_MAX, FEHL_FENSTER, SPERRE = 5, 600, 180
+ALPHA = "abcdefghjkmnpqrstuvwxyz23456789"
+NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,78}[A-Za-z0-9])?$")
+VER_RE = re.compile(r"^[0-9][0-9A-Za-z.+!-]{0,30}$")
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+def h(code):
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def laden():
+    try:
+        return json.load(open(OFFEN))
+    except (OSError, ValueError):
+        return {"offen": {}, "fehl": [], "sperre_bis": 0, "freigegeben": []}
+
+
+def speichern(st):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    with open(OFFEN + ".tmp", "w") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(OFFEN + ".tmp", OFFEN)
+
+
+def melden(text, level="info"):
+    os.makedirs(MELDUNG, mode=0o700, exist_ok=True)
+    p = os.path.join(MELDUNG, f"m.{int(time.time() * 1000)}.{secrets.token_hex(3)}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"text": text, "level": level}, f, ensure_ascii=False)
+
+
+def lies_sicher(pfad, maxlen):
+    fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("keine normale Datei")
+        return os.read(fd, maxlen)
+    finally:
+        os.close(fd)
+
+
+def antwort(req, d):
+    try:
+        os.unlink(req + ".res")
+    except FileNotFoundError:
+        pass
+    fd = os.open(req + ".res", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+
+
+def sauber(t, n):
+    t = re.sub(r"[\x00-\x1f\x7f‪-‮⁦-⁩]", " ", str(t or ""))
+    return " ".join(t.split())[:n]
+
+
+def pypi(name, version=None):
+    url = f"https://pypi.org/pypi/{name}/{version}/json" if version else f"https://pypi.org/pypi/{name}/json"
+    req = urllib.request.Request(url, headers={"User-Agent": "privatius-pip/1.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read(8 << 20))
+
+
+def im_wheelhouse(name):
+    n = norm(name).replace("-", "_")
+    return sorted(f for f in os.listdir(WHEELHOUSE) if f.lower().startswith(n + "-") and f.endswith(".whl"))
+
+
+def antrag(d, st, jetzt):
+    name, ver = str(d.get("name") or "").strip(), str(d.get("version") or "").strip()
+    grund = sauber(d.get("grund"), 300)
+    if not NAME_RE.match(name):
+        return {"ok": False, "error": "name ungültig (PyPI-Paketname, z. B. requests-oauthlib)"}
+    if ver and not VER_RE.match(ver):
+        return {"ok": False, "error": "version ungültig (z. B. 2.0.0) — oder weglassen für die neueste"}
+    if len(grund) < 5:
+        return {"ok": False, "error": "grund fehlt (wofür wird das Paket gebraucht?)"}
+    try:
+        info = pypi(name, ver or None)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"Paket auf PyPI nicht gefunden oder PyPI nicht erreichbar ({type(e).__name__})"}
+    i = info.get("info") or {}
+    ver = str(i.get("version") or ver)
+    if not VER_RE.match(ver):
+        return {"ok": False, "error": "unerwartete Versionsangabe von PyPI"}
+    urls = info.get("urls") or []
+    if not any(u.get("packagetype") == "bdist_wheel" for u in urls):
+        return {"ok": False, "error": f"{name} {ver} gibt es nicht als fertiges Wheel — nur Quellpaket (wird aus "
+                                      "Sicherheitsgründen nicht gebaut). Frag den Besitzer nach einer Alternative."}
+    if any(f.split("-")[1] == ver for f in im_wheelhouse(name) if "-" in f):
+        return {"ok": True, "status": "schon da", "hinweis": f"{name} {ver} liegt schon bereit: pip install {name}=={ver}"}
+    st["offen"] = {k: v for k, v in st["offen"].items() if jetzt - v["ts"] < TTL and norm(v["name"]) != norm(name)}
+    if len(st["offen"]) >= MAX_OFFEN:
+        return {"ok": False, "error": f"schon {MAX_OFFEN} Anträge offen — erst freigeben oder ablehnen lassen"}
+    hoch = min((u.get("upload_time_iso_8601") or "")[:10] for u in urls) if urls else "?"
+    proj = i.get("project_urls") or {}
+    quelle = next((str(v) for k, v in proj.items() if str(k).lower() in ("source", "source code", "repository", "github",
+                                                                         "homepage", "home")), "") or i.get("home_page") or ""
+    st["offen"][None] = {"name": str(i.get("name") or name), "version": ver, "grund": grund, "ts": jetzt,
+                         "summary": sauber(i.get("summary"), 200), "quelle": sauber(quelle, 120),
+                         "hochgeladen": hoch, "abh": len(i.get("requires_dist") or [])}
+    senden(st, str(i.get("name") or name))
+    log(f"Antrag {name} {ver}")
+    return {"ok": True, "status": "wartet",
+            "hinweis": "Der Besitzer hat den Antrag mit einem Code per Signal bekommen. Nach /pipok liegt das Paket in "
+                       "der Sandbox bereit (pip install <name>). Den Code kennst du nicht und brauchst ihn nicht."}
+
+
+def senden(st, name):
+    alt = [k for k, v in st["offen"].items() if norm(v["name"]) == norm(name)]
+    v = st["offen"].pop(alt[-1])
+    for k in alt[:-1]:
+        st["offen"].pop(k, None)
+    code = "".join(secrets.choice(ALPHA) for _ in range(4)) + "-" + "".join(secrets.choice(ALPHA) for _ in range(4))
+    st["offen"][h(code)] = v
+    speichern(st)
+    melden(f"📦 Paket-Antrag von Hermes: {v['name']} {v['version']}\nFreigeben: /pipok {code}\nAblehnen: /pipnein {code}\n"
+           f"(24 h gültig)\nWas: {v['summary'] or '-'}\nQuelle: {v['quelle'] or '-'}\n"
+           f"Erste Datei hochgeladen: {v['hochgeladen']} · direkte Abhängigkeiten: {v['abh']}\n"
+           f"Grund (laut Hermes): {v['grund']}\n"
+           "Unbekannt, sehr neu oder Name ähnlich einem bekannten Paket (Tippfehler-Falle)? Dann ablehnen.", "info")
+
+
+def herunterladen(name, ver):
+    if not NAME_RE.match(name) or not VER_RE.match(ver):
+        raise SystemExit("ungültig")
+    tmp = os.path.join(STATE, "laden-" + secrets.token_hex(4))
+    os.makedirs(tmp, mode=0o700)
+    try:
+        os.chown(tmp, 65534, 65534)
+        subprocess.run(["chcon", "-t", "container_file_t", "-l", "s0", tmp], check=True)
+        r = subprocess.run(["podman", "run", "--rm", "--pull=never", "--user", "65534:65534", "--cap-drop=all",
+                            "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp", "-e", "HOME=/tmp",
+                            "--memory=1g", "--pids-limit=256", "-v", f"{tmp}:/w", IMAGE,
+                            "pip", "download", "-q", "--only-binary=:all:", "--no-cache-dir",
+                            "--disable-pip-version-check", "--dest", "/w", f"{name}=={ver}"],
+                           capture_output=True, text=True, timeout=900)
+        dateien = sorted(os.listdir(tmp))
+        if r.returncode != 0:
+            raise RuntimeError(" ".join((r.stderr or r.stdout).split())[-300:])
+        if not dateien or any(not f.endswith(".whl") or "/" in f for f in dateien):
+            raise RuntimeError("unerwartete Dateien: " + ", ".join(dateien)[:200])
+        groesse = sum(os.lstat(os.path.join(tmp, f)).st_size for f in dateien)
+        if groesse > MAX_MB << 20 or len(dateien) > MAX_DATEIEN:
+            raise RuntimeError(f"zu groß ({groesse >> 20} MB, {len(dateien)} Dateien; Grenze {MAX_MB} MB/{MAX_DATEIEN})")
+        neu = []
+        for f in dateien:
+            src, dst = os.path.join(tmp, f), os.path.join(WHEELHOUSE, f)
+            if not stat.S_ISREG(os.lstat(src).st_mode):
+                raise RuntimeError(f"{f} ist keine normale Datei")
+            if not os.path.exists(dst):
+                shutil.copyfile(src, dst + ".tmp", follow_symlinks=False)
+                os.chmod(dst + ".tmp", 0o644)
+                os.replace(dst + ".tmp", dst)
+                neu.append(f)
+        subprocess.run(["chcon", "-R", "-t", "container_file_t", "-l", "s0", WHEELHOUSE], check=False)
+        kurz = sorted({"-".join(f.split("-")[:2]) for f in dateien})
+        melden(f"📦 Bereit in der Sandbox: {name} {ver} ({len(dateien)} Pakete, {groesse >> 20} MB, {len(neu)} neu)\n"
+               + ", ".join(kurz)[:1200] + "\nHermes installiert mit: pip install " + name, "info")
+        log(f"bereit: {name} {ver}: {len(dateien)} Dateien")
+    except Exception as e:  # noqa: BLE001
+        melden(f"⚠️ Paket {name} {ver} konnte nicht bereitgestellt werden: {type(e).__name__}: {str(e)[:400]}", "warn")
+        log(f"Fehler {name}: {e}")
+        return 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 0
+
+
+def bestaetigen(d, st, jetzt, ja):
+    if st.get("sperre_bis", 0) > jetzt:
+        return {"ok": False, "error": f"zu viele falsche Codes — noch {int(st['sperre_bis'] - jetzt) // 60 + 1} Min gesperrt"}
+    code = "".join(c for c in str(d.get("code") or "").lower() if c in ALPHA or c == "-")
+    if len(code) == 8:
+        code = code[:4] + "-" + code[4:]
+    v = st["offen"].get(h(code)) if code else None
+    if v and jetzt - v["ts"] >= TTL:
+        st["offen"].pop(h(code), None)
+        v = None
+    if not v:
+        st["fehl"] = [t for t in st.get("fehl", []) if jetzt - t < FEHL_FENSTER] + [jetzt]
+        if len(st["fehl"]) >= FEHL_MAX:
+            st["sperre_bis"], st["fehl"] = jetzt + SPERRE, []
+            melden("⚠️ 5 falsche Paket-Codes in 10 Min — 3 Min gesperrt. Warst du das nicht, prüfe Hermes.", "alarm")
+        speichern(st)
+        return {"ok": False, "error": "Code unbekannt oder abgelaufen"}
+    st["offen"].pop(h(code), None)
+    if not ja:
+        speichern(st)
+        log(f"abgelehnt: {v['name']}")
+        return {"ok": True, "text": f"Paket {v['name']} abgelehnt."}
+    st.setdefault("freigegeben", []).append({"name": v["name"], "version": v["version"], "ts": jetzt})
+    speichern(st)
+    subprocess.Popen(["systemd-run", "--quiet", "--collect", f"--unit=privatius-pip-laden-{secrets.token_hex(3)}",
+                      "-p", "TimeoutStartSec=1200", "/usr/local/sbin/privatius-pip", "herunterladen",
+                      v["name"], v["version"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log(f"freigegeben: {v['name']} {v['version']}")
+    return {"ok": True, "text": f"Paket {v['name']} {v['version']} freigegeben — Download läuft, Meldung folgt per Signal."}
+
+
+def anfragen():
+    jetzt = time.time()
+    st = laden()
+    for name in sorted(os.listdir(SPOOL)):
+        req = os.path.join(SPOOL, name)
+        if not name.endswith(".req") or name.startswith("."):
+            if name.endswith(".res"):
+                try:
+                    if jetzt - os.lstat(req).st_mtime > 120:
+                        os.unlink(req)
+                except FileNotFoundError:
+                    pass
+            continue
+        try:
+            roh = lies_sicher(req, 16 * 1024)
+        except (ValueError, OSError):
+            try:
+                os.unlink(req)
+            except OSError:
+                pass
+            continue
+        os.unlink(req)
+        try:
+            d = json.loads(roh.decode("utf-8"))
+            op = d.get("op")
+            if op == "antrag":
+                r = antrag(d, st, jetzt)
+            elif op in ("ok", "nein"):
+                r = bestaetigen(d, st, jetzt, op == "ok")
+            elif op == "liste":
+                r = {"ok": True, "bereit": sorted({"-".join(f.split("-")[:2]) for f in os.listdir(WHEELHOUSE)
+                                                   if f.endswith(".whl")}),
+                     "offen": sorted(f"{v['name']} {v['version']}" for v in st["offen"].values() if jetzt - v["ts"] < TTL)}
+            else:
+                r = {"ok": False, "error": "unbekannte Anfrage"}
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "error": f"Fehler: {type(e).__name__}"}
+            log(f"Fehler {type(e).__name__}: {e}")
+        antwort(req, r)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        ende = time.time() + 8
+        time.sleep(0.3)
+        while True:
+            anfragen()
+            offen = any(n.endswith(".req") and not n.startswith(".") for n in os.listdir(SPOOL))
+            if time.time() > ende or not offen:
+                time.sleep(0.5)
+                if time.time() > ende or not any(n.endswith(".req") and not n.startswith(".") for n in os.listdir(SPOOL)):
+                    return 0
+    if a[0] == "herunterladen" and len(a) == 3:
+        return herunterladen(a[1], a[2])
+    if a[0] == "liste":
+        st = laden()
+        print("bereit:", ", ".join(sorted({"-".join(f.split("-")[:2]) for f in os.listdir(WHEELHOUSE) if f.endswith(".whl")})) or "-")
+        for v in st["offen"].values():
+            print(f"offen: {v['name']} {v['version']} — {v['grund']}")
+    elif a[0] == "neu-senden" and len(a) > 1:
+        st = laden()
+        if not any(norm(v["name"]) == norm(a[1]) and time.time() - v["ts"] < TTL for v in st["offen"].values()):
+            print("kein offener Antrag mit diesem Namen")
+            return 1
+        senden(st, a[1])
+        print("neuer Code per Signal verschickt (alter Code ungültig)")
+    elif a[0] == "entfernen" and len(a) > 1 and NAME_RE.match(a[1]):
+        weg = im_wheelhouse(a[1])
+        for f in weg:
+            os.unlink(os.path.join(WHEELHOUSE, f))
+        print("entfernt:", ", ".join(weg) or "nichts (Abhängigkeiten bleiben)")
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

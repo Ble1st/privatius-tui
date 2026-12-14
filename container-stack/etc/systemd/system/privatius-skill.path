@@ -1,0 +1,9 @@
+[Unit]
+Description=privatius: Skill-Vorschläge und Freigaben von Hermes
+
+[Path]
+PathChanged=/srv/hermes-stack/run/skill
+Unit=privatius-skill.service
+
+[Install]
+WantedBy=multi-user.target

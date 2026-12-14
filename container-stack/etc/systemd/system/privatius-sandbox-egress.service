@@ -1,0 +1,12 @@
+[Unit]
+Description=privatius: Egress-Sperre für den Benutzer sandbox (Hermes-Terminal-Sandbox)
+After=firewalld.service
+Before=user@983.service privatius-sandbox-gateway.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/privatius/sandbox.nft
+
+[Install]
+WantedBy=multi-user.target

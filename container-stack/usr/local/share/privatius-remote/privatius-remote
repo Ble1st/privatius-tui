@@ -1,0 +1,104 @@
+#!/bin/bash
+# privatius-remote 2.0.1 (2026-12-14; 2.0.1: status endete ohne --updates mit Fehler) — Zwangsbefehl für den Schlüssel des ext-gateway (privatius-aicore).
+# Steht in ~privatius-remote/.ssh/authorized_keys als command="/usr/local/sbin/privatius-remote".
+# Erlaubt sind NUR:
+#   status | logs <dienst> <zeilen> | neustart <dienst>
+#   container | smart | update-status                       (2.0, lesen; über sudo-Hilfsprogramm)
+#   update-start sicherheit|alle | reboot                   (2.0, nur wenn UPDATES="1" in der Konfiguration)
+# Dienste: Positivliste in /etc/privatius-remote.conf (root-eigen), Zeile  DIENSTE="nginx.service docker.service"
+# Neustart über sudo, das nur "systemctl restart <dienst>" für genau diese Dienste erlaubt; alles andere,
+# was root braucht, nur über /usr/local/sbin/privatius-remote-root mit festen Argumenten (sudoers).
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+CONF=/etc/privatius-remote.conf
+ROOT=/usr/local/sbin/privatius-remote-root
+UNIT_RE='^[A-Za-z0-9@_.:-]{1,80}\.(service|timer|socket|target)$'
+DIENSTE=""
+[ -r "$CONF" ] && DIENSTE=$(sed -n 's/^DIENSTE="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$CONF" | tail -1)
+CMD=${SSH_ORIGINAL_COMMAND:-}
+log() { logger -t privatius-remote -p auth.notice -- "$*" 2>/dev/null || true; }
+nein() { echo "FEHLER: $*"; log "abgelehnt: ${CMD:0:120} ($*)"; exit 2; }
+[[ $CMD =~ ^[a-z][a-z-]{0,20}( [A-Za-z0-9@_.:-]+){0,2}$ ]] || nein "Befehl nicht erlaubt"
+read -r -a A <<< "$CMD"
+erlaubt() {
+  [[ $1 =~ $UNIT_RE ]] || return 1
+  local d; for d in $DIENSTE; do [ "$d" = "$1" ] && return 0; done; return 1
+}
+als_root() {
+  [ -x "$ROOT" ] || nein "Hilfsprogramm fehlt (Installer neu ausführen)"
+  sudo -n -l "$ROOT" "$@" >/dev/null 2>&1 || nein "auf diesem Server nicht freigegeben"
+  sudo -n "$ROOT" "$@"
+}
+neustart_noetig() {
+  if [ -e /run/reboot-required ] || [ -e /var/run/reboot-required ]; then return 0; fi
+  if command -v needs-restarting >/dev/null; then ! timeout 20 needs-restarting -r >/dev/null 2>&1; return; fi
+  return 1
+}
+case "${A[0]}" in
+  status)
+    [ ${#A[@]} -eq 1 ] || nein "status ohne Argumente"
+    printf 'version\t2.0.1\n'
+    printf 'host\t%s\n' "$(hostname)"
+    printf 'os\t%s\n' "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-?}")"
+    printf 'kernel\t%s\n' "$(uname -r)"
+    printf 'virt\t%s\n' "$(systemd-detect-virt 2>/dev/null || echo none)"
+    printf 'uptime_s\t%s\n' "$(cut -d. -f1 /proc/uptime)"
+    printf 'load\t%s\n' "$(cut -d' ' -f1-3 /proc/loadavg)"
+    printf 'cpus\t%s\n' "$(nproc 2>/dev/null || echo 0)"
+    printf 'cpu\t%s\n' "$(awk -F: '/^model name/{sub(/^[ \t]+/,"",$2); print $2; exit}' /proc/cpuinfo | cut -c1-80)"
+    printf 'procs\t%s\n' "$(ls -d /proc/[0-9]* 2>/dev/null | wc -l)"
+    printf 'mem\t%s %s\n' "$(awk '/^MemTotal:/{print $2}' /proc/meminfo)" "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+    printf 'swap\t%s %s\n' "$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)" "$(awk '/^SwapFree:/{print $2}' /proc/meminfo)"
+    t=0; for z in /sys/class/thermal/thermal_zone*/temp /sys/class/hwmon/hwmon*/temp*_input; do
+      [ -r "$z" ] || continue; v=$(cat "$z" 2>/dev/null); [[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt "$t" ] && t=$v
+    done
+    [ "$t" -gt 0 ] && printf 'temp\t%s\n' "$((t / 1000))"
+    # disk2: Größe Belegt Frei (KiB) Mount
+    df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null \
+      | awk 'NR>1 && $6 !~ /^\/(snap|run|sys|proc|dev)/ {printf "disk2\t%s %s %s %s\n", $2, $3, $4, $6}'
+    systemctl --failed --plain --no-legend 2>/dev/null | awk '{print "failed\t" $1}'
+    for d in $DIENSTE; do printf 'dienst\t%s %s\n' "$d" "$(systemctl is-active "$d" 2>/dev/null)"; done
+    if neustart_noetig; then echo $'reboot\t1'; else echo $'reboot\t0'; fi
+    if command -v apt-get >/dev/null; then
+      s=$(timeout 20 apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | grep '^Inst ')
+      printf 'updates\t%s\n' "$(printf '%s' "$s" | grep -c '^Inst ')"
+      printf 'updates_sicherheit\t%s\n' "$(printf '%s' "$s" | grep -ci 'securi')"
+    elif command -v dnf >/dev/null; then
+      printf 'updates\t%s\n' "$(timeout 25 dnf -C -q check-update 2>/dev/null | grep -cE '^[A-Za-z0-9_.+-]+\.[a-z0-9_]+ ')"
+      printf 'updates_sicherheit\t%s\n' "$(timeout 25 dnf -C -q check-update --security 2>/dev/null | grep -cE '^[A-Za-z0-9_.+-]+\.[a-z0-9_]+ ')"
+    else echo $'updates\t?'; fi
+    if [ -x "$ROOT" ] && grep -q '^UPDATES="1"' "$CONF" 2>/dev/null; then echo $'updates_erlaubt\t1'; fi
+    exit 0
+    ;;
+  logs)
+    [ ${#A[@]} -eq 3 ] && [[ ${A[2]} =~ ^[0-9]{1,3}$ ]] && [ "${A[2]}" -ge 1 ] && [ "${A[2]}" -le 200 ] || nein "logs <dienst> <1-200>"
+    erlaubt "${A[1]}" || nein "Dienst nicht freigegeben"
+    log "logs ${A[1]} ${A[2]}"
+    journalctl -u "${A[1]}" -n "${A[2]}" --no-pager -o short-iso -q 2>&1 | cut -c1-400
+    ;;
+  neustart)
+    [ ${#A[@]} -eq 2 ] || nein "neustart <dienst>"
+    erlaubt "${A[1]}" || nein "Dienst nicht freigegeben"
+    log "neustart ${A[1]}"
+    if sudo -n "$(command -v systemctl)" restart "${A[1]}"; then
+      sleep 2; echo "neu gestartet, Zustand: $(systemctl is-active "${A[1]}")"
+    else
+      echo "FEHLER: Neustart von ${A[1]} gescheitert"; exit 1
+    fi
+    ;;
+  container|smart|update-status)
+    [ ${#A[@]} -eq 1 ] || nein "${A[0]} ohne Argumente"
+    als_root "${A[0]}"
+    ;;
+  update-start)
+    [ ${#A[@]} -eq 2 ] && [[ ${A[1]} == sicherheit || ${A[1]} == alle ]] || nein "update-start sicherheit|alle"
+    log "update-start ${A[1]}"
+    als_root update-start "${A[1]}"
+    ;;
+  reboot)
+    [ ${#A[@]} -eq 1 ] || nein "reboot ohne Argumente"
+    log "reboot"
+    als_root reboot
+    ;;
+  *) nein "unbekannter Befehl" ;;
+esac

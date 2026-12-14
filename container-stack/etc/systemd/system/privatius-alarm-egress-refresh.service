@@ -1,0 +1,8 @@
+[Unit]
+Description=privatius: IPs fuer GroupAlarm/sipload neu aufloesen
+After=privatius-alarm-egress.service
+Requisite=privatius-alarm-egress.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/privatius-alarm-egress refresh

@@ -1,0 +1,12 @@
+[Unit]
+Description=privatius: Egress-Regeln fuer den Web-Container (Benutzer webgw)
+After=firewalld.service
+Before=user@991.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/privatius/webgw.nft
+
+[Install]
+WantedBy=multi-user.target
