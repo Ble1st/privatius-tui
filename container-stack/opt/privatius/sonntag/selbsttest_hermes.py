@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import socket
+import tempfile
 import sqlite3
 import time
 import urllib.request
@@ -65,8 +66,9 @@ def sprache():
     d = json.loads(s.makefile().readline())
     if not d.get("ok"):
         return False, "Sprachausgabe (Piper): " + str(d.get("error"))
-    f = "/tmp/selbsttest.wav"
-    open(f, "wb").write(base64.b64decode(d["wav_b64"]))
+    fd, f = tempfile.mkstemp(prefix="selbsttest-", suffix=".wav")
+    os.write(fd, base64.b64decode(d["wav_b64"]))
+    os.close(fd)
     try:
         sp = plugin("privatius-sprache")
         cls = [v for v in vars(sp).values() if isinstance(v, type) and hasattr(v, "transcribe")
